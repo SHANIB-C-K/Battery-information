@@ -213,8 +213,13 @@ def _run_upower(args: list[str]) -> str:
         )
     try:
         return subprocess.check_output(
-            ["upower", *args], text=True, stderr=subprocess.PIPE
+            ["upower", *args],
+            text=True,
+            stderr=subprocess.PIPE,
+            timeout=10,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("upower command timed out.") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip() or str(exc)
         raise RuntimeError(f"upower command failed: {detail}") from exc
@@ -1007,6 +1012,10 @@ def _collect_adb(serial: str | None = None) -> dict[str, Any]:
 
     base_cmd = ["adb"]
     if serial:
+        if not re.match(r"^[A-Za-z0-9._:-]+$", serial) or serial.startswith("-"):
+            raise RuntimeError(
+                f"Invalid ADB device serial '{serial}'."
+            )
         base_cmd.extend(["-s", serial])
 
     try:

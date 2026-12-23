@@ -213,6 +213,13 @@ Current Battery Service state:
         self.assertAlmostEqual(metrics["charge_counter_mah"], 2450.0, places=1)
         self.assertEqual(metrics["cycles"], 88)
 
+    def test_adb_rejects_invalid_serial(self) -> None:
+        from unittest.mock import patch
+        with patch("shutil.which", return_value="/usr/bin/adb"):
+            for bad_serial in ("-e", "abc;id", "phone$(whoami)", "a b"):
+                with self.assertRaises(RuntimeError):
+                    battery_info._collect_adb(bad_serial)
+
 
 if __name__ == "__main__":
     unittest.main()

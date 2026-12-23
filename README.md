@@ -9,7 +9,7 @@ A modern, lightweight cross-platform CLI dashboard to check **battery health, we
 ![Python](https://img.shields.io/badge/python-3.8%2B-3776AB)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-> **Contents:** [Preview](#preview) · [Features](#features) · [Requirements](#requirements) · [Install](#installation) · [Usage](#usage) · [Android Setup](ANDROID.md) · [FAQ](#faq) · [Author](#author)
+> **Contents:** [Preview](#preview) · [Features](#features) · [How It Works](#how-it-works) · [Install](#installation) · [Usage](#usage) · [Android](ANDROID.md) · [Security](SECURITY.md) · [FAQ](#faq) · [Author](#author)
 
 ## Preview
 
@@ -48,6 +48,26 @@ SHANIB C K · shanibck.futurinx.com             v1.2.0 · --watch --compact --js
 - **Script & status-bar friendly** — live auto-refreshing monitor (`--watch`), compact one-line summary (`--compact`), and structured JSON output (`--json`).
 - **Multi-battery support** — select a specific battery or Android serial with `--device` (e.g. `BAT0`, `BAT1`).
 - **Minimal dependencies** — pure Python standard library + `rich`.
+
+## How It Works
+
+`battery-info` detects your platform automatically, reads local read-only telemetry, normalizes it into a single schema, and renders a responsive Rich dashboard (or `--compact` / `--json`):
+
+- **Linux:** `upower -e` / `upower -i` + AC adapter status from `line_power_*`
+- **Windows:** `powercfg /batteryreport /xml` (cached 60s in an auto-cleaned temp directory) + PowerShell `Get-CimInstance` (`Win32_Battery` / optional `root\wmi BatteryStatus`)
+- **Android (Termux):** `termux-battery-status` + optional `/sys/class/power_supply/battery/*` enrichment
+- **Android (ADB):** `adb shell dumpsys battery` + `getprop` brand/model
+
+See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the complete flowchart, data schema, layout breakpoints, and error-handling strategy.
+
+## Security & Privacy
+
+- **Zero network requests / zero telemetry** — strictly local read-only hardware queries.
+- **No root or Administrator rights required** on Linux, Windows, or Android.
+- **Safe execution** — `shell=False` everywhere, strict input validation on `--device` / ADB serials, subprocess timeouts, and auto-deleted temporary files on Windows.
+- **Minimal dependencies** — Python standard library + `rich`.
+
+Read the full policy and vulnerability reporting process in **[SECURITY.md](SECURITY.md)**.
 
 ## Requirements
 
