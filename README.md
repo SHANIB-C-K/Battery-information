@@ -1,11 +1,11 @@
 # battery-info
 
-A modern, lightweight terminal battery health and power dashboard for Linux, powered by `UPower` and `Rich`.
+A modern, lightweight cross-platform terminal battery health and power dashboard for **Linux** (`UPower`) and **Windows** (`powercfg` + CIM/WMI), powered by `Rich`.
 
-![Platform](https://img.shields.io/badge/platform-Linux-blue)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue)
 ![Python](https://img.shields.io/badge/python-3.8%2B-3776AB)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Dependency](https://img.shields.io/badge/requires-upower%20%7C%20rich-informational)
+![Dependency](https://img.shields.io/badge/requires-rich-informational)
 
 ## Preview
 
@@ -28,35 +28,56 @@ battery-info  BAT0 · HP Primary                                  ● Fully Char
 │ Design Capacity            41.04 Wh │ │ Device                          BAT0 │
 │ Voltage                     12.93 V │ │ Technology               Lithium-ion │
 │ Power Draw                   0.00 W │ │ Warning                         None │
-│ AC Adapter                Connected │ │ Updated                       4s ago │
+│ AC Adapter                Connected │ │ Updated                       2s ago │
 ╰─────────────────────────────────────╯ ╰──────────────────────────────────────╯
-SHANIB C K · shanibck.futurinx.com             v1.0.0 · --watch --compact --json
+SHANIB C K · shanibck.futurinx.com             v1.1.0 · --watch --compact --json
 ```
 
-> Renders with a cohesive dark color palette and smooth RGB gradient progress bars in truecolor terminals. Respects `NO_COLOR` and `--no-color`.
+> Renders with a cohesive dark color palette, smooth RGB gradient progress bars, and a clickable developer link in modern terminals (Windows Terminal, GNOME Terminal, Kitty, Alacritty, WezTerm, VS Code). Respects `NO_COLOR` and `--no-color`.
 
 ## Features
 
+- **Cross-platform** — native telemetry on both **Linux** (`upower`) and **Windows 10/11** (`powercfg /batteryreport /xml` + PowerShell CIM/WMI) with zero extra dependencies beyond `rich`.
 - **Modern dashboard UI** — clean rounded cards, gradient bars, and status indicator pill designed to fit comfortably in a standard `80×24` terminal.
 - **Responsive layout** — adapts to narrow terminals (`< 72` cols) with a `2×2` grid and stacked panels, and caps width at `100` cols on ultrawide displays.
-- **Battery health & wear tracking** — shows current vs. design capacity, degradation percentage, Wh lost, cycle count, voltage, power draw, AC adapter status, and ETA.
+- **Battery health & wear tracking** — current vs. design capacity, degradation percentage, Wh lost, cycle count, voltage, power draw, AC adapter status, and ETA.
 - **Multiple output modes** — live auto-refreshing monitor (`--watch`), single-line summary (`--compact`), and script-friendly JSON (`--json`).
 - **Multi-battery support** — pick a specific battery with `--device` (e.g. `BAT0`, `BAT1`).
 
 ## Requirements
 
-- **Linux** with [`upower`](https://upower.freedesktop.org/) installed
-  - Debian / Ubuntu: `sudo apt install upower`
-  - Fedora: `sudo dnf install upower`
-  - Arch Linux: `sudo pacman -S upower`
 - **Python 3.8+**
 - **Rich** (`rich>=13.0.0`)
-  - Debian / Ubuntu: `sudo apt install python3-rich`
-  - Or via pip: `pip install -r requirements.txt`
+- **Linux**: [`upower`](https://upower.freedesktop.org/)
+  - Debian / Ubuntu: `sudo apt install upower python3-rich`
+  - Fedora: `sudo dnf install upower python3-rich`
+  - Arch Linux: `sudo pacman -S upower python-rich`
+- **Windows 10 / 11**: uses built-in `powercfg` and PowerShell (`Get-CimInstance`). Recommended terminal: [Windows Terminal](https://aka.ms/terminal) for best Unicode and truecolor rendering.
 
 ## Installation
 
-### Option 1: Install from Git clone (recommended)
+### Option 1: pip (Linux & Windows)
+
+```bash
+pip install git+https://github.com/SHANIB-C-K/Battery-information.git
+```
+
+### Option 2: Windows Installer (PowerShell)
+
+```powershell
+git clone https://github.com/SHANIB-C-K/Battery-information.git
+cd Battery-information
+.\install.ps1
+```
+
+Or run directly without installing:
+
+```powershell
+pip install rich
+python battery_info.py
+```
+
+### Option 3: Linux Installer (Bash)
 
 ```bash
 git clone https://github.com/SHANIB-C-K/Battery-information.git
@@ -64,16 +85,7 @@ cd Battery-information
 ./install.sh
 ```
 
-### Option 2: Manual install
-
-```bash
-git clone https://github.com/SHANIB-C-K/Battery-information.git
-cd Battery-information
-pip install --user -r requirements.txt
-install -Dm755 battery-info ~/.local/bin/battery-info
-```
-
-If `~/.local/bin` is not in your `PATH`, add this to your `~/.bashrc` or `~/.zshrc`:
+If `~/.local/bin` is not in your `PATH`, add this to `~/.bashrc` or `~/.zshrc`:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
@@ -111,15 +123,9 @@ battery-info --version
 
 ## Uninstall
 
-```bash
-./install.sh --uninstall
-```
-
-Or simply:
-
-```bash
-rm -f ~/.local/bin/battery-info
-```
+- **pip**: `pip uninstall battery-info-cli`
+- **Windows (`install.ps1`)**: `.\install.ps1 -Uninstall`
+- **Linux (`install.sh`)**: `./install.sh --uninstall`
 
 ## Author
 
@@ -130,7 +136,7 @@ Developed by **SHANIB C K**
 
 ## Contributing
 
-Issues and pull requests are welcome! Feel free to open an issue for bugs, feature requests, or compatibility improvements on different Linux laptops.
+Issues and pull requests are welcome! Feel free to open an issue for bugs, feature requests, or compatibility improvements on different laptops.
 
 ## License
 

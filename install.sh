@@ -5,6 +5,7 @@ APP_NAME="battery-info"
 INSTALL_DIR="${HOME}/.local/bin"
 TARGET="${INSTALL_DIR}/${APP_NAME}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${SCRIPT_DIR}/battery_info.py"
 
 if [[ "${1:-}" == "--uninstall" ]]; then
     if [[ -f "${TARGET}" ]]; then
@@ -18,6 +19,11 @@ fi
 
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: python3 is required but not installed." >&2
+    exit 1
+fi
+
+if [[ ! -f "${SOURCE}" ]]; then
+    echo "Error: battery_info.py not found in ${SCRIPT_DIR}" >&2
     exit 1
 fi
 
@@ -35,7 +41,7 @@ if ! python3 -c "import rich" >/dev/null 2>&1; then
 fi
 
 mkdir -p "${INSTALL_DIR}"
-install -m 755 "${SCRIPT_DIR}/${APP_NAME}" "${TARGET}"
+install -m 755 "${SOURCE}" "${TARGET}"
 echo "Installed ${APP_NAME} to ${TARGET}"
 
 case ":${PATH}:" in

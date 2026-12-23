@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Modern terminal battery dashboard powered by UPower and Rich."""
+"""Cross-platform terminal battery health and power dashboard.
+
+Supports Linux (UPower) and Windows (powercfg XML + CIM/WMI) with zero
+extra dependencies beyond Rich.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from rich import box
@@ -20,11 +27,11 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __author__ = "SHANIB C K"
 __website__ = "https://shanibck.futurinx.com/"
 
-# Cohesive Tokyo-Night / GitHub-Dark inspired palette
+# Cohesive GitHub-Dark inspired palette
 THEME = {
     "border": "#30363d",
     "border_accent": "#384152",
@@ -47,8 +54,155 @@ GRADIENTS = {
     "red": ((218, 54, 51), (248, 81, 73)),
 }
 
+CHEMISTRY_MAP = {
+    "lion": "Lithium-ion",
+    "li-ion": "Lithium-ion",
+    "lip": "Lithium-polymer",
+    "li-p": "Lithium-polymer",
+    "lipo": "Lithium-polymer",
+    "nimh": "NiMH",
+    "nicd": "NiCd",
+    "pbac": "Lead-acid",
+    "lead": "Lead-acid",
+}
+
 MAX_DASHBOARD_WIDTH = 100
 
+# Windows subprocess flag to suppress flashing console windows during --watch
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Cache for powercfg /batteryreport XML so --watch stays fast
+_WIN_REPORT_CACHE: dict[str, Any] = {"ts": 0.0, "batteries": [], "scan_time": ""}
+_WIN_REPORT_TTL = 60.0
+
+_WIN_PS_QUERY = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$win32 = @(Get-CimInstance -ClassName Win32_Battery | ForEach-Object {
+    @{
+        DeviceID = [string]$_.DeviceID
+        Name = [string]$_.Name
+        EstimatedChargeRemaining = $_.EstimatedChargeRemaining
+        BatteryStatus = $_.BatteryStatus
+        EstimatedRunTime = $_.EstimatedRunTime
+        TimeToFullCharge = $_.TimeToFullCharge
+        DesignVoltage = $_.DesignVoltage
+        Chemistry = $_.Chemistry
+    }
+})
+$wmiStatus = @(Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus | ForEach-Object {
+    @{
+        InstanceName = [string]$_.InstanceName
+        PowerOnline = $_.PowerOnline
+        Charging = $_.Charging
+        Discharging = $_.Discharging
+        Critical = $_.Critical
+        Voltage = $_.Voltage
+        RemainingCapacity = $_.RemainingCapacity
+        ChargeRate = $_.ChargeRate
+        DischargeRate = $_.DischargeRate
+    }
+})
+@{
+    win32 = $win32
+    wmiStatus = $wmiStatus
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def _configure_stdio() -> None:
+    """Ensure UTF-8 output on Windows consoles to avoid cp1252 encoding errors."""
+    if os.name == "nt":
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(sys, stream_name, None)
+            if stream is not None and hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _classify_health(health: float | None) -> tuple[str, str]:
+    if health is None:
+        return "Unknown", "yellow"
+    if health >= 80:
+        return "Good", "green"
+    if health >= 60:
+        return "Fair", "yellow"
+    return "Weak", "red"
+
+
+def _classify_charge(percentage: float | None, state: str) -> str:
+    if percentage is None:
+        return "cyan"
+    if state == "charging":
+        return "cyan"
+    if state == "fully-charged":
+        return "green"
+    if percentage < 20:
+        return "red"
+    if percentage < 45:
+        return "yellow"
+    return "green"
+
+
+def _format_chemistry(raw: str | None) -> str:
+    if not raw:
+        return "Unknown"
+    cleaned = raw.strip()
+    mapped = CHEMISTRY_MAP.get(cleaned.lower())
+    if mapped:
+        return mapped
+    return cleaned.capitalize() if cleaned.islower() else cleaned
+
+
+def _format_eta_minutes(minutes: float | None) -> str | None:
+    """Format a duration in minutes compactly (e.g. 144 -> '2h 24m')."""
+    if minutes is None or minutes <= 0:
+        return None
+    total_min = int(round(minutes))
+    if total_min <= 0:
+        return None
+    if total_min >= 60:
+        hrs, mins = divmod(total_min, 60)
+        return f"{hrs}h {mins:02d}m"
+    return f"{total_min}m"
+
+
+def format_eta(raw: str | None) -> str | None:
+    """Format UPower ETA text compactly (e.g. '2.4 hours' -> '2h 24m')."""
+    if not raw:
+        return None
+    match = re.match(r"([\d.]+)\s*(second|minute|hour|day)s?", raw.strip().lower())
+    if not match:
+        return raw.strip()
+    amount = float(match.group(1))
+    unit = match.group(2)
+    if unit == "hour":
+        return _format_eta_minutes(amount * 60)
+    if unit == "minute":
+        return _format_eta_minutes(amount)
+    if unit == "second":
+        return f"{int(round(amount))}s"
+    return f"{amount:.1f}d"
+
+
+def format_relative_updated(raw: str) -> str:
+    """Shorten UPower's verbose updated timestamp to a concise relative string."""
+    if not raw:
+        return "N/A"
+    match = re.search(r"\(([^)]+)\)", raw)
+    if not match:
+        return raw[:20]
+    rel = match.group(1).strip()
+    rel = re.sub(r"\s+seconds?\s+ago$", "s ago", rel)
+    rel = re.sub(r"\s+minutes?\s+ago$", "m ago", rel)
+    rel = re.sub(r"\s+hours?\s+ago$", "h ago", rel)
+    return rel
+
+
+# ---------------------------------------------------------------------------
+# Linux backend (UPower)
+# ---------------------------------------------------------------------------
 
 def _run_upower(args: list[str]) -> str:
     """Execute a upower command and return stdout."""
@@ -112,46 +266,8 @@ def parse_int(data: dict[str, str], key: str) -> int | None:
     return int(round(val)) if val is not None else None
 
 
-def format_relative_updated(raw: str) -> str:
-    """Shorten UPower's verbose updated timestamp to a concise relative string."""
-    if not raw:
-        return "N/A"
-    match = re.search(r"\(([^)]+)\)", raw)
-    if not match:
-        return raw[:20]
-    rel = match.group(1).strip()
-    rel = re.sub(r"\s+seconds?\s+ago$", "s ago", rel)
-    rel = re.sub(r"\s+minutes?\s+ago$", "m ago", rel)
-    rel = re.sub(r"\s+hours?\s+ago$", "h ago", rel)
-    return rel
-
-
-def format_eta(raw: str | None) -> str | None:
-    """Format UPower ETA text compactly (e.g. '2.4 hours' -> '2h 24m')."""
-    if not raw:
-        return None
-    match = re.match(r"([\d.]+)\s*(second|minute|hour|day)s?", raw.strip().lower())
-    if not match:
-        return raw.strip()
-    amount = float(match.group(1))
-    unit = match.group(2)
-    if unit == "hour":
-        total_min = int(round(amount * 60))
-        hrs, mins = divmod(total_min, 60)
-        return f"{hrs}h {mins:02d}m" if hrs else f"{mins}m"
-    if unit == "minute":
-        total_min = int(round(amount))
-        if total_min >= 60:
-            hrs, mins = divmod(total_min, 60)
-            return f"{hrs}h {mins:02d}m"
-        return f"{total_min}m"
-    if unit == "second":
-        return f"{int(round(amount))}s"
-    return f"{amount:.1f}d"
-
-
-def collect_metrics(device_name: str | None = None) -> dict[str, Any]:
-    """Gather and normalize battery telemetry from UPower."""
+def _collect_linux(device_name: str | None = None) -> dict[str, Any]:
+    """Gather and normalize battery telemetry from UPower on Linux."""
     batteries = list_batteries()
     if not batteries:
         raise RuntimeError("No battery detected on this system.")
@@ -192,41 +308,16 @@ def collect_metrics(device_name: str | None = None) -> dict[str, Any]:
     )
 
     state = raw.get("state", "unknown").lower()
-    time_to_empty = format_eta(raw.get("time to empty"))
-    time_to_full = format_eta(raw.get("time to full"))
-
-    if health is None:
-        condition, health_key = "Unknown", "yellow"
-    elif health >= 80:
-        condition, health_key = "Good", "green"
-    elif health >= 60:
-        condition, health_key = "Fair", "yellow"
-    else:
-        condition, health_key = "Weak", "red"
-
-    if percentage is None:
-        charge_key = "cyan"
-    elif state == "charging":
-        charge_key = "cyan"
-    elif state == "fully-charged":
-        charge_key = "green"
-    elif percentage < 20:
-        charge_key = "red"
-    elif percentage < 45:
-        charge_key = "yellow"
-    else:
-        charge_key = "green"
+    condition, health_key = _classify_health(health)
+    charge_key = _classify_charge(percentage, state)
 
     return {
+        "source": "upower",
         "device_path": target,
         "device": raw.get("native-path") or target.split("/battery_")[-1],
         "vendor": raw.get("vendor") or "Unknown",
         "model": raw.get("model") or "Unknown",
-        "technology": (
-            raw.get("technology", "Unknown").capitalize()
-            if raw.get("technology")
-            else "Unknown"
-        ),
+        "technology": _format_chemistry(raw.get("technology")),
         "state": state,
         "warning_level": (raw.get("warning-level") or "none").title(),
         "ac_online": ac_online,
@@ -241,14 +332,353 @@ def collect_metrics(device_name: str | None = None) -> dict[str, Any]:
         "energy_design_wh": energy_design,
         "energy_rate_w": energy_rate,
         "voltage_v": voltage,
-        "time_to_empty": time_to_empty,
-        "time_to_full": time_to_full,
+        "time_to_empty": format_eta(raw.get("time to empty")),
+        "time_to_full": format_eta(raw.get("time to full")),
         "updated": format_relative_updated(raw.get("updated", "")),
         "updated_raw": raw.get("updated", ""),
         "charge_color_key": charge_key,
         "health_color_key": health_key,
     }
 
+
+# ---------------------------------------------------------------------------
+# Windows backend (powercfg XML + PowerShell CIM/WMI)
+# ---------------------------------------------------------------------------
+
+def _strip_xml_ns(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _xml_child_text(elem: ET.Element, name: str) -> str:
+    for child in elem:
+        if _strip_xml_ns(child.tag) == name and child.text:
+            return child.text.strip()
+    return ""
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(str(value).strip())
+        return num if num >= 0 else None
+    except ValueError:
+        return None
+
+
+def _safe_int(value: Any) -> int | None:
+    num = _safe_float(value)
+    return int(round(num)) if num is not None else None
+
+
+def parse_windows_battery_report_xml(xml_text: str) -> tuple[list[dict[str, Any]], str]:
+    """Parse batteries and scan time from `powercfg /batteryreport /xml` output."""
+    root = ET.fromstring(xml_text)
+    batteries: list[dict[str, Any]] = []
+    scan_time = ""
+
+    for elem in root.iter():
+        tag = _strip_xml_ns(elem.tag)
+        if tag == "ScanTime" and elem.text and not scan_time:
+            scan_time = elem.text.strip()
+        elif tag == "Battery":
+            design_mwh = _safe_float(_xml_child_text(elem, "DesignCapacity"))
+            full_mwh = _safe_float(_xml_child_text(elem, "FullChargeCapacity"))
+            cycles = _safe_int(_xml_child_text(elem, "CycleCount"))
+            voltage_mv = _safe_float(_xml_child_text(elem, "DesignVoltage"))
+
+            batteries.append({
+                "id": _xml_child_text(elem, "Id"),
+                "manufacturer": _xml_child_text(elem, "Manufacturer"),
+                "chemistry": _xml_child_text(elem, "Chemistry"),
+                "design_wh": design_mwh / 1000.0 if design_mwh is not None and design_mwh > 0 else None,
+                "full_wh": full_mwh / 1000.0 if full_mwh is not None and full_mwh > 0 else None,
+                "cycles": cycles,
+                "voltage_v": voltage_mv / 1000.0 if voltage_mv is not None and voltage_mv > 0 else None,
+            })
+
+    return batteries, scan_time
+
+
+def _read_windows_report(force_refresh: bool = False) -> tuple[list[dict[str, Any]], str]:
+    """Run `powercfg /batteryreport /xml` into a temporary directory with short caching."""
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _WIN_REPORT_CACHE["batteries"]
+        and (now - _WIN_REPORT_CACHE["ts"]) < _WIN_REPORT_TTL
+    ):
+        return _WIN_REPORT_CACHE["batteries"], _WIN_REPORT_CACHE["scan_time"]
+
+    if shutil.which("powercfg") is None:
+        return [], ""
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="battery_info_") as tmp_dir:
+            report_path = os.path.join(tmp_dir, "battery-report.xml")
+            subprocess.run(
+                ["powercfg", "/batteryreport", "/xml", "/output", report_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=15,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            with open(report_path, "r", encoding="utf-8", errors="replace") as fh:
+                batteries, scan_time = parse_windows_battery_report_xml(fh.read())
+            _WIN_REPORT_CACHE["ts"] = now
+            _WIN_REPORT_CACHE["batteries"] = batteries
+            _WIN_REPORT_CACHE["scan_time"] = scan_time
+            return batteries, scan_time
+    except (OSError, subprocess.SubprocessError, ET.ParseError):
+        return [], ""
+
+
+def _as_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _read_windows_live() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Query Win32_Battery and optional root\\wmi BatteryStatus via PowerShell."""
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if shell is None:
+        return [], []
+    try:
+        raw = subprocess.check_output(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", _WIN_PS_QUERY],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            creationflags=_SUBPROCESS_FLAGS,
+        ).strip()
+        if not raw:
+            return [], []
+        payload = json.loads(raw)
+        return _as_list(payload.get("win32")), _as_list(payload.get("wmiStatus"))
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return [], []
+
+
+def _format_win_timestamp(raw: str) -> str:
+    if not raw:
+        return "Just now"
+    # Example: 2026-12-23T18:00:00Z -> 18:00
+    match = re.search(r"T(\d{2}:\d{2})", raw)
+    return f"Report {match.group(1)}" if match else raw[:16]
+
+
+def build_windows_metrics(
+    report_batteries: list[dict[str, Any]],
+    win32_list: list[dict[str, Any]],
+    wmi_list: list[dict[str, Any]],
+    scan_time: str = "",
+    device_name: str | None = None,
+) -> dict[str, Any]:
+    """Merge Windows powercfg XML + CIM/WMI readings into normalized metrics."""
+    count = max(len(report_batteries), len(win32_list), len(wmi_list))
+    if count == 0:
+        raise RuntimeError("No battery detected on this Windows system.")
+
+    candidates: list[str] = []
+    for idx in range(count):
+        rep = report_batteries[idx] if idx < len(report_batteries) else {}
+        w32 = win32_list[idx] if idx < len(win32_list) else {}
+        dev_id = (rep.get("id") or w32.get("DeviceID") or f"BAT{idx}").strip()
+        candidates.append(dev_id)
+
+    selected_idx = 0
+    if device_name:
+        target_lower = device_name.strip().lower()
+        found = None
+        for idx, cid in enumerate(candidates):
+            rep = report_batteries[idx] if idx < len(report_batteries) else {}
+            w32 = win32_list[idx] if idx < len(win32_list) else {}
+            aliases = {
+                cid.lower(),
+                f"bat{idx}",
+                str(idx),
+                (rep.get("id") or "").lower(),
+                (w32.get("Name") or "").lower(),
+                (w32.get("DeviceID") or "").lower(),
+            }
+            if target_lower in aliases:
+                found = idx
+                break
+        if found is None:
+            available = ", ".join(candidates)
+            raise RuntimeError(
+                f"Battery '{device_name}' not found. Available: {available}"
+            )
+        selected_idx = found
+
+    rep = report_batteries[selected_idx] if selected_idx < len(report_batteries) else {}
+    w32 = win32_list[selected_idx] if selected_idx < len(win32_list) else {}
+    wmi = wmi_list[selected_idx] if selected_idx < len(wmi_list) else {}
+
+    percentage = _safe_float(w32.get("EstimatedChargeRemaining"))
+    energy_full = rep.get("full_wh")
+    energy_design = rep.get("design_wh")
+
+    rem_mwh = _safe_float(wmi.get("RemainingCapacity"))
+    energy = (
+        rem_mwh / 1000.0
+        if rem_mwh is not None and rem_mwh > 0
+        else (energy_full * (percentage / 100.0) if energy_full is not None and percentage is not None else None)
+    )
+
+    if percentage is None and energy is not None and energy_full and energy_full > 0:
+        percentage = min(100.0, (energy / energy_full) * 100.0)
+
+    health = (
+        (energy_full / energy_design) * 100.0
+        if energy_full is not None and energy_design and energy_design > 0
+        else None
+    )
+    wear = max(0.0, 100.0 - health) if health is not None else None
+    loss_wh = (
+        max(0.0, energy_design - energy_full)
+        if energy_design is not None and energy_full is not None
+        else None
+    )
+
+    # Power draw & voltage (prefer live WMI BatteryStatus, fallback to report/Win32)
+    charge_mw = _safe_float(wmi.get("ChargeRate")) or 0.0
+    discharge_mw = _safe_float(wmi.get("DischargeRate")) or 0.0
+    if wmi:
+        energy_rate = max(charge_mw, discharge_mw) / 1000.0
+    else:
+        energy_rate = None
+
+    wmi_voltage_mv = _safe_float(wmi.get("Voltage"))
+    w32_voltage_mv = _safe_float(w32.get("DesignVoltage"))
+    if wmi_voltage_mv and wmi_voltage_mv > 0:
+        voltage = wmi_voltage_mv / 1000.0
+    elif w32_voltage_mv and w32_voltage_mv > 0:
+        voltage = w32_voltage_mv / 1000.0
+    else:
+        voltage = rep.get("voltage_v")
+
+    # Determine battery state & AC status
+    status_code = _safe_int(w32.get("BatteryStatus"))
+    ac_online: bool | None = None
+    if isinstance(wmi.get("PowerOnline"), bool):
+        ac_online = wmi["PowerOnline"]
+    elif status_code in {2, 3, 6, 7, 8, 9, 11}:
+        ac_online = True
+    elif status_code in {1, 4, 5}:
+        ac_online = False
+
+    warning_level = "None"
+    if wmi.get("Critical") is True or status_code == 5:
+        warning_level = "Critical"
+    elif status_code == 4:
+        warning_level = "Low"
+
+    if wmi.get("Charging") is True or status_code in {6, 7, 8, 9}:
+        state = "charging"
+    elif wmi.get("Discharging") is True or status_code in {1, 4, 5}:
+        state = "discharging"
+    elif status_code == 3 or (ac_online is True and percentage is not None and percentage >= 99):
+        state = "fully-charged"
+    elif status_code in {2, 11}:
+        state = "pending-charge" if (percentage is not None and percentage < 99) else "fully-charged"
+    else:
+        state = "unknown"
+
+    # Estimate ETA (ignore sentinel values like 71582788 or 65535)
+    run_min = _safe_float(w32.get("EstimatedRunTime"))
+    if run_min is not None and (run_min <= 0 or run_min >= 100000):
+        run_min = None
+    full_min = _safe_float(w32.get("TimeToFullCharge"))
+    if full_min is not None and (full_min <= 0 or full_min >= 65535):
+        full_min = None
+
+    if state == "discharging" and run_min is None and energy and discharge_mw > 0:
+        run_min = (energy / (discharge_mw / 1000.0)) * 60.0
+    if state == "charging" and full_min is None and energy is not None and energy_full and charge_mw > 0:
+        remaining = max(0.0, energy_full - energy)
+        if remaining > 0:
+            full_min = (remaining / (charge_mw / 1000.0)) * 60.0
+
+    # Win32_Battery.Chemistry numeric code fallback if powercfg chemistry is missing
+    win32_chem_map = {
+        3: "Lead-acid",
+        4: "NiCd",
+        5: "NiMH",
+        6: "Lithium-ion",
+        7: "Zinc-air",
+        8: "Lithium-polymer",
+    }
+    chem_raw = rep.get("chemistry")
+    if chem_raw:
+        technology = _format_chemistry(chem_raw)
+    else:
+        chem_code = _safe_int(w32.get("Chemistry"))
+        technology = win32_chem_map.get(chem_code, "Unknown") if chem_code else "Unknown"
+
+    device_id = (rep.get("id") or w32.get("DeviceID") or f"BAT{selected_idx}").strip()
+    model = (w32.get("Name") or rep.get("id") or "Primary").strip()
+    vendor = (rep.get("manufacturer") or "Unknown").strip()
+    condition, health_key = _classify_health(health)
+    charge_key = _classify_charge(percentage, state)
+
+    return {
+        "source": "windows",
+        "device_path": device_id,
+        "device": device_id,
+        "vendor": vendor,
+        "model": model,
+        "technology": technology,
+        "state": state,
+        "warning_level": warning_level,
+        "ac_online": ac_online,
+        "percentage": percentage,
+        "health": health,
+        "condition": condition,
+        "wear": wear,
+        "loss_wh": loss_wh,
+        "cycles": rep.get("cycles"),
+        "energy_wh": energy,
+        "energy_full_wh": energy_full,
+        "energy_design_wh": energy_design,
+        "energy_rate_w": energy_rate,
+        "voltage_v": voltage,
+        "time_to_empty": _format_eta_minutes(run_min) if state == "discharging" else None,
+        "time_to_full": _format_eta_minutes(full_min) if state == "charging" else None,
+        "updated": _format_win_timestamp(scan_time),
+        "updated_raw": scan_time,
+        "charge_color_key": charge_key,
+        "health_color_key": health_key,
+    }
+
+
+def _collect_windows(device_name: str | None = None) -> dict[str, Any]:
+    """Gather battery telemetry on Windows via powercfg XML and PowerShell CIM/WMI."""
+    report_batteries, scan_time = _read_windows_report()
+    win32_list, wmi_list = _read_windows_live()
+    return build_windows_metrics(
+        report_batteries=report_batteries,
+        win32_list=win32_list,
+        wmi_list=wmi_list,
+        scan_time=scan_time,
+        device_name=device_name,
+    )
+
+
+def collect_metrics(device_name: str | None = None) -> dict[str, Any]:
+    """Dispatch battery telemetry collection for the current operating system."""
+    if os.name == "nt":
+        return _collect_windows(device_name)
+    return _collect_linux(device_name)
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
 
 def status_meta(state: str) -> tuple[str, str, str]:
     """Return (glyph, label, color_hex) for a battery state."""
@@ -585,7 +1015,10 @@ def render_compact(m: dict[str, Any]) -> Text:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="battery-info",
-        description="Modern terminal battery health and power dashboard powered by UPower.",
+        description=(
+            "Modern terminal battery health and power dashboard "
+            "for Linux (UPower) and Windows (powercfg / WMI)."
+        ),
         epilog=f"Developed by {__author__} ({__website__})",
     )
     parser.add_argument(
@@ -629,6 +1062,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     args = build_parser().parse_args(argv)
     if args.interval <= 0:
         print("Error: --interval must be greater than 0.", file=sys.stderr)
