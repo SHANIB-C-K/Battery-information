@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "battery-info-cli"
-version = "1.1.0"
-description = "Modern cross-platform terminal battery health and power dashboard for Linux and Windows."
+version = "1.2.0"
+description = "Modern cross-platform terminal battery health and power dashboard for Linux, Windows, and Android."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "SHANIB C K" }]
-keywords = ["battery", "cli", "terminal", "rich", "upower", "windows", "linux", "power"]
+keywords = ["battery", "cli", "terminal", "rich", "upower", "windows", "linux", "android", "termux", "adb", "power"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",

@@ -132,6 +132,87 @@ class TestBatteryInfoParsers(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             battery_info.build_windows_metrics([], [], [])
 
+    def test_parse_termux_battery_json_and_narrow_phone_render(self) -> None:
+        raw = """{
+            "health": "GOOD",
+            "percentage": 78,
+            "plugged": "PLUGGED_AC",
+            "status": "CHARGING",
+            "temperature": 33.4,
+            "current": -1450000
+        }"""
+        metrics = battery_info.parse_termux_battery_json(raw)
+        self.assertEqual(metrics["source"], "termux")
+        self.assertEqual(metrics["percentage"], 78.0)
+        self.assertEqual(metrics["state"], "charging")
+        self.assertEqual(metrics["power_source"], "AC")
+        self.assertTrue(metrics["ac_online"])
+        self.assertEqual(metrics["health_state"], "Good")
+        self.assertAlmostEqual(metrics["temperature_c"], 33.4, places=1)
+        self.assertAlmostEqual(metrics["current_ma"], 1450.0, places=1)
+
+        # Phone screen narrow widths (42 and 80 cols)
+        for width in (42, 80):
+            console = Console(no_color=True)
+            with console.capture() as cap:
+                console.print(battery_info.render_dashboard(metrics, width))
+            out = cap.get()
+            self.assertIn("shanibck.futurinx.com", out)
+            self.assertLessEqual(max(len(line) for line in out.splitlines()), width)
+
+    def test_parse_termux_with_sysfs_enrichment(self) -> None:
+        raw = """{
+            "health": "GOOD",
+            "percentage": 64,
+            "plugged": "UNPLUGGED",
+            "status": "DISCHARGING",
+            "temperature": 29.8,
+            "current": 420000
+        }"""
+        sysfs = {
+            "cycle_count": "214",
+            "voltage_now": "3920000",
+            "charge_full": "4500000",
+            "charge_full_design": "5000000",
+            "technology": "Li-poly",
+        }
+        metrics = battery_info.parse_termux_battery_json(raw, sysfs)
+        self.assertEqual(metrics["cycles"], 214)
+        self.assertAlmostEqual(metrics["voltage_v"], 3.92, places=2)
+        self.assertAlmostEqual(metrics["health"], 90.0, places=1)
+        self.assertEqual(metrics["condition"], "Good")
+
+    def test_parse_dumpsys_battery(self) -> None:
+        sample = """
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  Wireless powered: false
+  status: 2
+  health: 2
+  present: true
+  level: 55
+  scale: 100
+  voltage: 4050
+  temperature: 312
+  technology: Li-ion
+  Charge counter: 2450000
+  Cycle count: 88
+"""
+        metrics = battery_info.parse_dumpsys_battery(
+            sample, vendor="Google", model="Pixel 8", serial="ABC123"
+        )
+        self.assertEqual(metrics["source"], "adb")
+        self.assertEqual(metrics["vendor"], "Google")
+        self.assertEqual(metrics["model"], "Pixel 8")
+        self.assertEqual(metrics["power_source"], "USB")
+        self.assertEqual(metrics["state"], "charging")
+        self.assertEqual(metrics["percentage"], 55.0)
+        self.assertAlmostEqual(metrics["voltage_v"], 4.05, places=2)
+        self.assertAlmostEqual(metrics["temperature_c"], 31.2, places=1)
+        self.assertAlmostEqual(metrics["charge_counter_mah"], 2450.0, places=1)
+        self.assertEqual(metrics["cycles"], 88)
+
 
 if __name__ == "__main__":
     unittest.main()

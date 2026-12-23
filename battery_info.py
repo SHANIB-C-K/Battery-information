@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Cross-platform terminal battery health and power dashboard.
 
-Supports Linux (UPower) and Windows (powercfg XML + CIM/WMI) with zero
-extra dependencies beyond Rich.
+Supports Linux (UPower), Windows (powercfg XML + CIM/WMI), Android
+(Termux:API), and connected Android devices via ADB (`--adb`).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __author__ = "SHANIB C K"
 __website__ = "https://shanibck.futurinx.com/"
 
@@ -669,10 +669,399 @@ def _collect_windows(device_name: str | None = None) -> dict[str, Any]:
     )
 
 
-def collect_metrics(device_name: str | None = None) -> dict[str, Any]:
+def _is_termux() -> bool:
+    """Detect whether running inside Termux on Android."""
+    return (
+        "TERMUX_VERSION" in os.environ
+        or "com.termux" in os.environ.get("PREFIX", "")
+    )
+
+
+def _read_sysfs_text(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _classify_temp(temp_c: float | None) -> tuple[str, str]:
+    if temp_c is None:
+        return "Unknown", "yellow"
+    if temp_c < 10:
+        return "Cold", "cyan"
+    if temp_c < 36:
+        return "Normal", "green"
+    if temp_c < 43:
+        return "Warm", "yellow"
+    return "Hot", "red"
+
+
+def _health_key_from_label(label: str) -> str:
+    low = label.lower()
+    if low == "good":
+        return "green"
+    if low in {"overheat", "dead", "over voltage", "failure"}:
+        return "red"
+    if low in {"cold", "warm"}:
+        return "cyan"
+    return "yellow"
+
+
+# ---------------------------------------------------------------------------
+# Android backend (Termux:API + optional sysfs)
+# ---------------------------------------------------------------------------
+
+def parse_termux_battery_json(
+    raw_json: str,
+    sysfs: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
+    """Parse `termux-battery-status` JSON output with optional sysfs enrichment."""
+    data = json.loads(raw_json)
+    sysfs = sysfs or {}
+
+    percentage = _safe_float(data.get("percentage"))
+    temp_c = _safe_float(data.get("temperature"))
+    raw_status = str(data.get("status", "UNKNOWN")).strip().upper()
+    raw_health = str(data.get("health", "UNKNOWN")).strip().upper()
+    raw_plugged = str(data.get("plugged", "UNPLUGGED")).strip().upper()
+
+    status_map = {
+        "CHARGING": "charging",
+        "DISCHARGING": "discharging",
+        "FULL": "fully-charged",
+        "NOT_CHARGING": "pending-charge",
+        "UNKNOWN": "unknown",
+    }
+    state = status_map.get(raw_status, "unknown")
+
+    plugged_map = {
+        "UNPLUGGED": ("Battery", False),
+        "PLUGGED_AC": ("AC", True),
+        "PLUGGED_USB": ("USB", True),
+        "PLUGGED_WIRELESS": ("Wireless", True),
+    }
+    power_source, ac_online = plugged_map.get(raw_plugged, ("Unknown", None))
+
+    health_label_map = {
+        "GOOD": "Good",
+        "OVERHEAT": "Overheat",
+        "DEAD": "Dead",
+        "OVER_VOLTAGE": "Over Voltage",
+        "UNSPECIFIED_FAILURE": "Failure",
+        "COLD": "Cold",
+        "UNKNOWN": "Unknown",
+    }
+    health_state = health_label_map.get(raw_health, raw_health.replace("_", " ").title())
+
+    # Current in microamps from Termux:API (signed on many devices)
+    current_ma: float | None = None
+    raw_current = data.get("current")
+    if isinstance(raw_current, (int, float)) and not isinstance(raw_current, bool):
+        # Termux reports microamps (µA) on standard Android HALs
+        current_ma = abs(float(raw_current)) / 1000.0 if abs(raw_current) >= 1000 else abs(float(raw_current))
+
+    # Optional sysfs enrichment (available on rooted devices or permissive kernels)
+    voltage_v: float | None = None
+    volt_raw = _safe_float(sysfs.get("voltage_now"))
+    if volt_raw and volt_raw > 0:
+        voltage_v = volt_raw / 1_000_000.0 if volt_raw > 100_000 else volt_raw / 1000.0
+
+    cycles = _safe_int(sysfs.get("cycle_count"))
+    technology = _format_chemistry(sysfs.get("technology"))
+
+    energy_full_wh: float | None = None
+    energy_design_wh: float | None = None
+    health_pct: float | None = None
+    wear_pct: float | None = None
+    loss_wh: float | None = None
+
+    c_full = _safe_float(sysfs.get("charge_full"))
+    c_design = _safe_float(sysfs.get("charge_full_design"))
+    if c_full and c_design and c_design > 0:
+        health_pct = (c_full / c_design) * 100.0
+        wear_pct = max(0.0, 100.0 - health_pct)
+        if voltage_v:
+            # µAh -> Wh via nominal voltage
+            scale = 1_000_000.0 if c_design > 100_000 else 1000.0
+            energy_full_wh = (c_full / scale) * voltage_v
+            energy_design_wh = (c_design / scale) * voltage_v
+            loss_wh = max(0.0, energy_design_wh - energy_full_wh)
+
+    energy_rate_w = (
+        (voltage_v * (current_ma / 1000.0))
+        if voltage_v is not None and current_ma is not None and current_ma > 0
+        else None
+    )
+
+    condition = _classify_health(health_pct)[0] if health_pct is not None else health_state
+    health_key = (
+        _classify_health(health_pct)[1]
+        if health_pct is not None
+        else _health_key_from_label(health_state)
+    )
+    warning_level = (
+        "Critical" if raw_health in {"OVERHEAT", "DEAD", "OVER_VOLTAGE"}
+        else "Low" if (percentage is not None and percentage <= 15 and state == "discharging")
+        else "None"
+    )
+
+    return {
+        "source": "termux",
+        "device_path": "termux-battery-status",
+        "device": "Battery",
+        "vendor": "Android",
+        "model": "Termux",
+        "technology": technology,
+        "state": state,
+        "power_source": power_source,
+        "health_state": health_state,
+        "temperature_c": temp_c,
+        "current_ma": current_ma,
+        "charge_counter_mah": None,
+        "warning_level": warning_level,
+        "ac_online": ac_online,
+        "percentage": percentage,
+        "health": health_pct,
+        "condition": condition,
+        "wear": wear_pct,
+        "loss_wh": loss_wh,
+        "cycles": cycles,
+        "energy_wh": None,
+        "energy_full_wh": energy_full_wh,
+        "energy_design_wh": energy_design_wh,
+        "energy_rate_w": energy_rate_w,
+        "voltage_v": voltage_v,
+        "time_to_empty": None,
+        "time_to_full": None,
+        "updated": "Just now",
+        "updated_raw": "",
+        "charge_color_key": _classify_charge(percentage, state),
+        "health_color_key": health_key,
+    }
+
+
+def _collect_termux() -> dict[str, Any]:
+    """Gather battery telemetry inside Termux using `termux-battery-status`."""
+    if shutil.which("termux-battery-status") is None:
+        raise RuntimeError(
+            "termux-battery-status not found. Install it in Termux:\n"
+            "  pkg install termux-api\n"
+            "And install the Termux:API app from F-Droid:\n"
+            "  https://f-droid.org/en/packages/com.termux.api/"
+        )
+    try:
+        raw = subprocess.check_output(
+            ["termux-battery-status"],
+            text=True,
+            stderr=subprocess.PIPE,
+            timeout=8,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "termux-battery-status timed out. Make sure the Termux:API Android "
+            "app is installed from the same source as Termux (F-Droid recommended) "
+            "and battery optimization is disabled for it."
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip() or str(exc)
+        raise RuntimeError(f"termux-battery-status failed: {detail}") from exc
+
+    base = "/sys/class/power_supply/battery"
+    sysfs = {
+        "cycle_count": _read_sysfs_text(f"{base}/cycle_count"),
+        "voltage_now": _read_sysfs_text(f"{base}/voltage_now"),
+        "charge_full": _read_sysfs_text(f"{base}/charge_full"),
+        "charge_full_design": _read_sysfs_text(f"{base}/charge_full_design"),
+        "technology": _read_sysfs_text(f"{base}/technology"),
+    }
+    return parse_termux_battery_json(raw, sysfs)
+
+
+# ---------------------------------------------------------------------------
+# Android via ADB backend (`battery-info --adb`)
+# ---------------------------------------------------------------------------
+
+def parse_dumpsys_battery(
+    output: str,
+    vendor: str = "Android",
+    model: str = "Device",
+    serial: str = "ADB",
+) -> dict[str, Any]:
+    """Parse `adb shell dumpsys battery` output into normalized metrics."""
+    kv: dict[str, str] = {}
+    for line in output.splitlines():
+        match = re.match(r"^\s*([A-Za-z][A-Za-z0-9 _-]*?):\s*(.*)$", line)
+        if match:
+            kv[match.group(1).strip().lower()] = match.group(2).strip()
+
+    if "level" not in kv and "status" not in kv:
+        raise RuntimeError("Could not parse battery info from `adb shell dumpsys battery`.")
+
+    level = _safe_float(kv.get("level"))
+    scale = _safe_float(kv.get("scale")) or 100.0
+    percentage = round((level / scale) * 100.0, 2) if level is not None and scale > 0 else None
+
+    status_code = _safe_int(kv.get("status"))
+    status_map = {
+        2: "charging",
+        3: "discharging",
+        4: "pending-charge",
+        5: "fully-charged",
+    }
+    state = status_map.get(status_code or 0, "unknown")
+
+    health_code = _safe_int(kv.get("health"))
+    health_map = {
+        2: "Good",
+        3: "Overheat",
+        4: "Dead",
+        5: "Over Voltage",
+        6: "Failure",
+        7: "Cold",
+    }
+    health_state = health_map.get(health_code or 0, "Unknown")
+
+    ac_powered = kv.get("ac powered", "").lower() == "true"
+    usb_powered = kv.get("usb powered", "").lower() == "true"
+    wireless_powered = kv.get("wireless powered", "").lower() == "true"
+    dock_powered = kv.get("dock powered", "").lower() == "true"
+
+    if ac_powered:
+        power_source, ac_online = "AC", True
+    elif wireless_powered:
+        power_source, ac_online = "Wireless", True
+    elif usb_powered:
+        power_source, ac_online = "USB", True
+    elif dock_powered:
+        power_source, ac_online = "Dock", True
+    else:
+        power_source, ac_online = "Battery", False
+
+    raw_volt = _safe_float(kv.get("voltage"))
+    voltage_v = None
+    if raw_volt is not None and raw_volt > 0:
+        voltage_v = raw_volt / 1000.0 if raw_volt > 100 else raw_volt
+
+    raw_temp = _safe_float(kv.get("temperature"))
+    temp_c = (raw_temp / 10.0) if raw_temp is not None else None
+
+    raw_counter = _safe_float(kv.get("charge counter"))
+    charge_counter_mah = (
+        raw_counter / 1000.0
+        if raw_counter is not None and raw_counter > 0
+        else None
+    )
+
+    cycles = _safe_int(kv.get("cycle count"))
+    technology = _format_chemistry(kv.get("technology"))
+    warning_level = (
+        "Critical" if health_code in {3, 4, 5}
+        else "Low" if (percentage is not None and percentage <= 15 and state == "discharging")
+        else "None"
+    )
+
+    return {
+        "source": "adb",
+        "device_path": serial,
+        "device": serial,
+        "vendor": vendor or "Android",
+        "model": model or "Device",
+        "technology": technology,
+        "state": state,
+        "power_source": power_source,
+        "health_state": health_state,
+        "temperature_c": temp_c,
+        "current_ma": None,
+        "charge_counter_mah": charge_counter_mah,
+        "warning_level": warning_level,
+        "ac_online": ac_online,
+        "percentage": percentage,
+        "health": None,
+        "condition": health_state,
+        "wear": None,
+        "loss_wh": None,
+        "cycles": cycles,
+        "energy_wh": None,
+        "energy_full_wh": None,
+        "energy_design_wh": None,
+        "energy_rate_w": None,
+        "voltage_v": voltage_v,
+        "time_to_empty": None,
+        "time_to_full": None,
+        "updated": "Just now",
+        "updated_raw": "",
+        "charge_color_key": _classify_charge(percentage, state),
+        "health_color_key": _health_key_from_label(health_state),
+    }
+
+
+def _collect_adb(serial: str | None = None) -> dict[str, Any]:
+    """Gather battery telemetry from a connected Android phone via ADB."""
+    if shutil.which("adb") is None:
+        raise RuntimeError(
+            "adb is not installed. Install Android platform-tools:\n"
+            "  Debian/Ubuntu: sudo apt install adb\n"
+            "  Windows:       winget install Google.PlatformTools"
+        )
+
+    base_cmd = ["adb"]
+    if serial:
+        base_cmd.extend(["-s", serial])
+
+    try:
+        output = subprocess.check_output(
+            [*base_cmd, "shell", "dumpsys", "battery"],
+            text=True,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip() or str(exc)
+        raise RuntimeError(
+            f"adb failed: {detail}\n"
+            "Ensure USB Debugging is enabled and the phone is authorized."
+        ) from exc
+
+    vendor = "Android"
+    model = "Device"
+    dev_label = serial or "ADB"
+    try:
+        vendor_out = subprocess.check_output(
+            [*base_cmd, "shell", "getprop", "ro.product.manufacturer"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=_SUBPROCESS_FLAGS,
+        ).strip()
+        model_out = subprocess.check_output(
+            [*base_cmd, "shell", "getprop", "ro.product.model"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=_SUBPROCESS_FLAGS,
+        ).strip()
+        if vendor_out:
+            vendor = vendor_out.capitalize() if vendor_out.islower() else vendor_out
+        if model_out:
+            model = model_out
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return parse_dumpsys_battery(output, vendor=vendor, model=model, serial=dev_label)
+
+
+def collect_metrics(device_name: str | None = None, use_adb: bool = False) -> dict[str, Any]:
     """Dispatch battery telemetry collection for the current operating system."""
+    if use_adb:
+        return _collect_adb(device_name)
     if os.name == "nt":
         return _collect_windows(device_name)
+    if _is_termux():
+        return _collect_termux()
+    if shutil.which("upower") is None and shutil.which("termux-battery-status") is not None:
+        return _collect_termux()
     return _collect_linux(device_name)
 
 
@@ -770,8 +1159,10 @@ def _wear_color(wear: float | None) -> str:
 
 def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
     """Compose the full modern terminal dashboard."""
-    inner_width = max(48, min(width, MAX_DASHBOARD_WIDTH))
+    inner_width = max(36, min(width, MAX_DASHBOARD_WIDTH))
     wide = inner_width >= 72
+    tiny = inner_width < 48
+    is_android = m.get("source") in {"termux", "adb"}
     glyph, status_label, status_color = status_meta(m["state"])
 
     # 1. Clean borderless header bar
@@ -781,8 +1172,9 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
 
     title = Text()
     title.append("battery-info", style=f"bold {THEME['text']}")
-    title.append("  ", style="")
-    title.append(f"{m['device']} · {m['vendor']} {m['model']}", style=THEME["muted"])
+    if not tiny:
+        title.append("  ", style="")
+        title.append(f"{m['device']} · {m['vendor']} {m['model']}", style=THEME["muted"])
 
     pill = Text()
     pill.append(f"{glyph} ", style=f"bold {status_color}")
@@ -790,25 +1182,55 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
 
     header.add_row(title, pill)
 
-    rule = Text("─" * inner_width, style=THEME["border"])
+    header_parts: list[Any] = [header]
+    if tiny:
+        header_parts.append(
+            Text(f"{m['vendor']} {m['model']} · {m['device']}", style=THEME["muted"], no_wrap=True, overflow="ellipsis")
+        )
+    header_parts.append(Text("─" * inner_width, style=THEME["border"]))
+    header_parts.append(Text(""))
 
     # 2. KPI metric cards
     charge_val = f"{m['percentage']:.0f}%" if m["percentage"] is not None else "N/A"
-    health_val = f"{m['health']:.1f}%" if m["health"] is not None else "N/A"
-    cycles_val = str(m["cycles"]) if m["cycles"] is not None else "N/A"
-    wear_val = f"{m['wear']:.1f}%" if m["wear"] is not None else "N/A"
-
     charge_accent = THEME[m["charge_color_key"]]
     health_accent = THEME[m["health_color_key"]]
-    wear_accent = _wear_color(m["wear"])
 
-    wear_sub = f"-{m['loss_wh']:.1f} Wh lost" if m["loss_wh"] is not None else "degradation"
-    cards = [
-        kpi_card("Charge", charge_val, _eta_summary(m), charge_accent),
-        kpi_card("Health", health_val, f"{m['condition']} condition", health_accent),
-        kpi_card("Cycles", cycles_val, "charge cycles", THEME["purple"]),
-        kpi_card("Wear", wear_val, wear_sub, wear_accent),
-    ]
+    if is_android:
+        health_val = f"{m['health']:.1f}%" if m["health"] is not None else (m.get("health_state") or "N/A")
+        health_sub = f"{m['condition']} condition" if m["health"] is not None else "Android status"
+        temp_c = m.get("temperature_c")
+        temp_label, temp_key = _classify_temp(temp_c)
+        temp_val = f"{temp_c:.1f}°C" if temp_c is not None else "N/A"
+        power_src = m.get("power_source") or "Battery"
+        charge_sub = f"via {power_src}" if m["ac_online"] else _eta_summary(m)
+
+        if m["cycles"] is not None:
+            fourth_card = kpi_card("Cycles", str(m["cycles"]), "charge cycles", THEME["purple"])
+        elif m["voltage_v"] is not None:
+            fourth_card = kpi_card("Voltage", f"{m['voltage_v']:.2f} V", "battery volt", THEME["purple"])
+        elif m.get("current_ma") is not None:
+            fourth_card = kpi_card("Current", f"{m['current_ma']:.0f} mA", "live draw", THEME["purple"])
+        else:
+            fourth_card = kpi_card("Power", power_src, "input source", THEME["purple"])
+
+        cards = [
+            kpi_card("Charge", charge_val, charge_sub, charge_accent),
+            kpi_card("Health", health_val, health_sub, health_accent),
+            kpi_card("Temp", temp_val, temp_label, THEME[temp_key]),
+            fourth_card,
+        ]
+    else:
+        health_val = f"{m['health']:.1f}%" if m["health"] is not None else "N/A"
+        cycles_val = str(m["cycles"]) if m["cycles"] is not None else "N/A"
+        wear_val = f"{m['wear']:.1f}%" if m["wear"] is not None else "N/A"
+        wear_accent = _wear_color(m["wear"])
+        wear_sub = f"-{m['loss_wh']:.1f} Wh lost" if m["loss_wh"] is not None else "degradation"
+        cards = [
+            kpi_card("Charge", charge_val, _eta_summary(m), charge_accent),
+            kpi_card("Health", health_val, f"{m['condition']} condition", health_accent),
+            kpi_card("Cycles", cycles_val, "charge cycles", THEME["purple"]),
+            kpi_card("Wear", wear_val, wear_sub, wear_accent),
+        ]
 
     if wide:
         kpi_grid = Table.grid(expand=True, padding=(0, 1))
@@ -822,42 +1244,56 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
         kpi_grid.add_row(cards[0], cards[1])
         kpi_grid.add_row(cards[2], cards[3])
 
-    # 3. Sleek energy & health gauge panel
-    bar_width = max(14, inner_width - (38 if wide else 21))
+    # 3. Sleek energy & health/temperature gauge panel
+    bar_width = max(10, inner_width - (39 if wide else 23))
     gauges = Table.grid(expand=True, padding=(0, 1))
     gauges.add_column(width=7, no_wrap=True)
     gauges.add_column(ratio=1, no_wrap=True)
-    gauges.add_column(width=6, justify="right", no_wrap=True)
+    gauges.add_column(width=7 if is_android and m["health"] is None else 6, justify="right", no_wrap=True)
     if wide:
         gauges.add_column(width=15, justify="right", style=THEME["muted"], no_wrap=True)
 
     charge_detail = (
         f"{m['energy_wh']:.1f} / {m['energy_full_wh']:.1f} Wh"
         if m["energy_wh"] is not None and m["energy_full_wh"] is not None
-        else "N/A"
+        else (f"{m['charge_counter_mah']:.0f} mAh" if m.get("charge_counter_mah") else "N/A")
     )
-    health_detail = (
-        f"{m['energy_full_wh']:.1f} / {m['energy_design_wh']:.1f} Wh"
-        if m["energy_full_wh"] is not None and m["energy_design_wh"] is not None
-        else "N/A"
-    )
-
     charge_row = [
         Text("Charge", style=f"bold {THEME['text']}"),
         gradient_bar(m["percentage"], bar_width, m["charge_color_key"]),
         Text(charge_val, style=f"bold {charge_accent}"),
     ]
-    health_row = [
-        Text("Health", style=f"bold {THEME['text']}"),
-        gradient_bar(m["health"], bar_width, m["health_color_key"]),
-        Text(health_val, style=f"bold {health_accent}"),
-    ]
     if wide:
         charge_row.append(charge_detail)
-        health_row.append(health_detail)
-
     gauges.add_row(*charge_row)
-    gauges.add_row(*health_row)
+
+    if is_android and m["health"] is None:
+        temp_c = m.get("temperature_c")
+        temp_label, temp_key = _classify_temp(temp_c)
+        temp_pct = max(0.0, min(100.0, (temp_c / 60.0) * 100.0)) if temp_c is not None else None
+        temp_val = f"{temp_c:.1f}°C" if temp_c is not None else "N/A"
+        second_row = [
+            Text("Temp", style=f"bold {THEME['text']}"),
+            gradient_bar(temp_pct, bar_width, temp_key),
+            Text(temp_val, style=f"bold {THEME[temp_key]}"),
+        ]
+        if wide:
+            second_row.append(f"{temp_label} (0-60°C)")
+        gauges.add_row(*second_row)
+    else:
+        health_detail = (
+            f"{m['energy_full_wh']:.1f} / {m['energy_design_wh']:.1f} Wh"
+            if m["energy_full_wh"] is not None and m["energy_design_wh"] is not None
+            else "N/A"
+        )
+        health_row = [
+            Text("Health", style=f"bold {THEME['text']}"),
+            gradient_bar(m["health"], bar_width, m["health_color_key"]),
+            Text(f"{m['health']:.1f}%" if m["health"] is not None else "N/A", style=f"bold {health_accent}"),
+        ]
+        if wide:
+            health_row.append(health_detail)
+        gauges.add_row(*health_row)
 
     gauge_panel = Panel(
         gauges,
@@ -869,63 +1305,92 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
     )
 
     # 4. Power & Device detail panels
-    ac_text = (
-        "Connected" if m["ac_online"] is True
-        else "Disconnected" if m["ac_online"] is False
-        else "Unknown"
-    )
-    ac_style = (
-        f"bold {THEME['green']}" if m["ac_online"] is True
-        else f"{THEME['muted']}"
-    )
-
-    power_rows = [
-        (
-            "Current Energy",
-            f"{m['energy_wh']:.2f} Wh" if m["energy_wh"] is not None else "N/A",
-            THEME["text"],
-        ),
-        (
-            "Full Capacity",
-            f"{m['energy_full_wh']:.2f} Wh" if m["energy_full_wh"] is not None else "N/A",
-            THEME["text"],
-        ),
-        (
-            "Design Capacity",
-            f"{m['energy_design_wh']:.2f} Wh" if m["energy_design_wh"] is not None else "N/A",
-            THEME["text"],
-        ),
-        (
-            "Voltage",
-            f"{m['voltage_v']:.2f} V" if m["voltage_v"] is not None else "N/A",
-            THEME["text"],
-        ),
-        (
-            "Power Draw",
-            f"{m['energy_rate_w']:.2f} W" if m["energy_rate_w"] is not None else "N/A",
-            THEME["yellow"] if (m["energy_rate_w"] or 0) > 0 else THEME["text"],
-        ),
-        ("AC Adapter", ac_text, ac_style),
-    ]
-
     warn_style = (
         THEME["green"] if m["warning_level"].lower() == "none"
         else f"bold {THEME['yellow']}" if m["warning_level"].lower() == "low"
         else f"bold {THEME['red']}"
     )
 
-    device_rows = [
-        ("Vendor", m["vendor"], THEME["text"]),
-        ("Model", m["model"], THEME["text"]),
-        ("Device", m["device"], THEME["text"]),
-        ("Technology", m["technology"], THEME["text"]),
-        ("Warning", m["warning_level"], warn_style),
-        ("Updated", m["updated"], THEME["muted"]),
-    ]
+    if is_android:
+        power_src = m.get("power_source") or "Battery"
+        temp_c = m.get("temperature_c")
+        _, temp_key = _classify_temp(temp_c)
+        current_ma = m.get("current_ma")
+        charge_mah = m.get("charge_counter_mah")
+
+        power_rows = [
+            ("Power Source", power_src, f"bold {THEME['green']}" if m["ac_online"] else THEME["muted"]),
+            ("Temperature", f"{temp_c:.1f} °C" if temp_c is not None else "N/A", THEME[temp_key] if temp_c is not None else THEME["muted"]),
+            ("Voltage", f"{m['voltage_v']:.2f} V" if m["voltage_v"] is not None else "N/A", THEME["text"]),
+            (
+                "Current" if current_ma is not None or charge_mah is None else "Charge Left",
+                f"{current_ma:.0f} mA" if current_ma is not None else (f"{charge_mah:.0f} mAh" if charge_mah is not None else "N/A"),
+                THEME["text"],
+            ),
+            ("Power Draw", f"{m['energy_rate_w']:.2f} W" if m["energy_rate_w"] is not None else "N/A", THEME["text"]),
+            ("Warning", m["warning_level"], warn_style),
+        ]
+
+        device_rows = [
+            ("Source", "Termux:API" if m["source"] == "termux" else "ADB", THEME["cyan"]),
+            ("Vendor", m["vendor"], THEME["text"]),
+            ("Model", m["model"], THEME["text"]),
+            ("Health State", m.get("health_state") or m["condition"], THEME[m["health_color_key"]]),
+            ("Technology", m["technology"], THEME["text"]),
+            ("Cycles", str(m["cycles"]) if m["cycles"] is not None else "N/A", THEME["text"]),
+        ]
+        power_title = "Power & Thermal"
+    else:
+        ac_text = (
+            "Connected" if m["ac_online"] is True
+            else "Disconnected" if m["ac_online"] is False
+            else "Unknown"
+        )
+        ac_style = (
+            f"bold {THEME['green']}" if m["ac_online"] is True
+            else f"{THEME['muted']}"
+        )
+        power_rows = [
+            (
+                "Current Energy",
+                f"{m['energy_wh']:.2f} Wh" if m["energy_wh"] is not None else "N/A",
+                THEME["text"],
+            ),
+            (
+                "Full Capacity",
+                f"{m['energy_full_wh']:.2f} Wh" if m["energy_full_wh"] is not None else "N/A",
+                THEME["text"],
+            ),
+            (
+                "Design Capacity",
+                f"{m['energy_design_wh']:.2f} Wh" if m["energy_design_wh"] is not None else "N/A",
+                THEME["text"],
+            ),
+            (
+                "Voltage",
+                f"{m['voltage_v']:.2f} V" if m["voltage_v"] is not None else "N/A",
+                THEME["text"],
+            ),
+            (
+                "Power Draw",
+                f"{m['energy_rate_w']:.2f} W" if m["energy_rate_w"] is not None else "N/A",
+                THEME["yellow"] if (m["energy_rate_w"] or 0) > 0 else THEME["text"],
+            ),
+            ("AC Adapter", ac_text, ac_style),
+        ]
+        device_rows = [
+            ("Vendor", m["vendor"], THEME["text"]),
+            ("Model", m["model"], THEME["text"]),
+            ("Device", m["device"], THEME["text"]),
+            ("Technology", m["technology"], THEME["text"]),
+            ("Warning", m["warning_level"], warn_style),
+            ("Updated", m["updated"], THEME["muted"]),
+        ]
+        power_title = "Power & Capacity"
 
     power_panel = Panel(
         kv_table(power_rows),
-        title=f"[bold {THEME['cyan']}]Power & Capacity[/]",
+        title=f"[bold {THEME['cyan']}]{power_title}[/]",
         title_align="left",
         box=box.ROUNDED,
         border_style=THEME["border"],
@@ -950,18 +1415,20 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
 
     # 5. Subtle footer with clickable developer link
     author_text = Text()
-    author_text.append(f"{__author__} · ", style=THEME["dim"])
+    if not tiny:
+        author_text.append(f"{__author__} · ", style=THEME["dim"])
     website_label = re.sub(r"^https?://", "", __website__).rstrip("/")
     author_text.append(
         website_label,
         style=f"{THEME['muted']} link {__website__}",
     )
 
-    hints = (
-        f"v{__version__} · --watch --compact --json"
-        if inner_width >= 76
-        else f"v{__version__} · --help"
-    )
+    if inner_width >= 76:
+        hints = f"v{__version__} · --watch --compact --json"
+    elif inner_width >= 50:
+        hints = f"v{__version__} · --help"
+    else:
+        hints = f"v{__version__}"
 
     footer = Table.grid(expand=True)
     footer.add_column(ratio=1, no_wrap=True)
@@ -970,9 +1437,7 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
 
     return Constrain(
         Group(
-            header,
-            rule,
-            Text(""),
+            *header_parts,
             kpi_grid,
             gauge_panel,
             details_grid,
@@ -1002,6 +1467,10 @@ def render_compact(m: dict[str, Any]) -> Text:
             f"{m['health']:.1f}% health",
             style=THEME[m["health_color_key"]],
         )
+    elif m.get("temperature_c") is not None:
+        _, temp_key = _classify_temp(m["temperature_c"])
+        line.append("  ·  ", style=THEME["dim"])
+        line.append(f"{m['temperature_c']:.1f}°C", style=THEME[temp_key])
     if m["cycles"] is not None:
         line.append("  ·  ", style=THEME["dim"])
         line.append(f"{m['cycles']} cycles", style=THEME["muted"])
@@ -1016,10 +1485,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="battery-info",
         description=(
-            "Modern terminal battery health and power dashboard "
-            "for Linux (UPower) and Windows (powercfg / WMI)."
+            "Modern terminal battery health and power dashboard for "
+            "Linux (UPower), Windows (powercfg / WMI), and Android (Termux / ADB)."
         ),
         epilog=f"Developed by {__author__} ({__website__})",
+    )
+    parser.add_argument(
+        "--adb",
+        action="store_true",
+        help="read battery info from a connected Android device via ADB",
     )
     parser.add_argument(
         "-w", "--watch",
@@ -1069,11 +1543,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     console = Console(no_color=args.no_color)
-    display_width = max(48, min(console.size.width, MAX_DASHBOARD_WIDTH))
+    display_width = max(36, min(console.size.width, MAX_DASHBOARD_WIDTH))
 
     try:
         if args.json:
-            metrics = collect_metrics(args.device)
+            metrics = collect_metrics(args.device, use_adb=args.adb)
             output = {
                 k: v for k, v in metrics.items()
                 if not k.endswith("_color_key")
@@ -1082,25 +1556,25 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.compact:
-            console.print(render_compact(collect_metrics(args.device)))
+            console.print(render_compact(collect_metrics(args.device, use_adb=args.adb)))
             return 0
 
         if args.watch:
             with Live(
-                render_dashboard(collect_metrics(args.device), display_width),
+                render_dashboard(collect_metrics(args.device, use_adb=args.adb), display_width),
                 console=console,
                 screen=True,
                 auto_refresh=False,
             ) as live:
                 while True:
                     time.sleep(args.interval)
-                    display_width = max(48, min(console.size.width, MAX_DASHBOARD_WIDTH))
+                    display_width = max(36, min(console.size.width, MAX_DASHBOARD_WIDTH))
                     live.update(
-                        render_dashboard(collect_metrics(args.device), display_width),
+                        render_dashboard(collect_metrics(args.device, use_adb=args.adb), display_width),
                         refresh=True,
                     )
         else:
-            console.print(render_dashboard(collect_metrics(args.device), display_width))
+            console.print(render_dashboard(collect_metrics(args.device, use_adb=args.adb), display_width))
             return 0
 
     except KeyboardInterrupt:
