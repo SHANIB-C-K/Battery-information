@@ -21,6 +21,8 @@ from rich.table import Table
 from rich.text import Text
 
 __version__ = "1.0.0"
+__author__ = "SHANIB C K"
+__website__ = "https://shanibck.futurinx.com/"
 
 # Cohesive Tokyo-Night / GitHub-Dark inspired palette
 THEME = {
@@ -516,14 +518,25 @@ def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
     else:
         details_grid = Group(power_panel, device_panel)
 
-    # 5. Subtle footer
-    footer = Table.grid(expand=True)
-    footer.add_column(ratio=1)
-    footer.add_column(justify="right", no_wrap=True)
-    footer.add_row(
-        Text(f"upower · battery-info v{__version__}", style=THEME["dim"]),
-        Text("--watch  --compact  --json", style=THEME["dim"]),
+    # 5. Subtle footer with clickable developer link
+    author_text = Text()
+    author_text.append(f"{__author__} · ", style=THEME["dim"])
+    website_label = re.sub(r"^https?://", "", __website__).rstrip("/")
+    author_text.append(
+        website_label,
+        style=f"{THEME['muted']} link {__website__}",
     )
+
+    hints = (
+        f"v{__version__} · --watch --compact --json"
+        if inner_width >= 76
+        else f"v{__version__} · --help"
+    )
+
+    footer = Table.grid(expand=True)
+    footer.add_column(ratio=1, no_wrap=True)
+    footer.add_column(justify="right", no_wrap=True)
+    footer.add_row(author_text, Text(hints, style=THEME["dim"]))
 
     return Constrain(
         Group(
@@ -573,6 +586,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="battery-info",
         description="Modern terminal battery health and power dashboard powered by UPower.",
+        epilog=f"Developed by {__author__} ({__website__})",
     )
     parser.add_argument(
         "-w", "--watch",
@@ -609,7 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-v", "--version",
         action="version",
-        version=f"%(prog)s {__version__}",
+        version=f"%(prog)s {__version__} — {__author__} ({__website__})",
     )
     return parser
 

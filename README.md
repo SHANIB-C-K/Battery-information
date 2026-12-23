@@ -30,7 +30,7 @@ battery-info  BAT0 · HP Primary                                  ● Fully Char
 │ Power Draw                   0.00 W │ │ Warning                         None │
 │ AC Adapter                Connected │ │ Updated                       4s ago │
 ╰─────────────────────────────────────╯ ╰──────────────────────────────────────╯
-upower · battery-info v1.0.0                          --watch  --compact  --json
+SHANIB C K · shanibck.futurinx.com             v1.0.0 · --watch --compact --json
 ```
 
 > Renders with a cohesive dark color palette and smooth RGB gradient progress bars in truecolor terminals. Respects `NO_COLOR` and `--no-color`.
@@ -120,6 +120,13 @@ Or simply:
 ```bash
 rm -f ~/.local/bin/battery-info
 ```
+
+## Author
+
+Developed by **SHANIB C K**
+
+- Website: [shanibck.futurinx.com](https://shanibck.futurinx.com/)
+- GitHub: [@SHANIB-C-K](https://github.com/SHANIB-C-K)
 
 ## Contributing
 
