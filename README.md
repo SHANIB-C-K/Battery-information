@@ -1,11 +1,15 @@
-# battery-info
+# battery-info — Terminal Battery Health, Cycle Count & Power Monitor
 
-A modern, lightweight cross-platform terminal battery health and power dashboard for **Linux** (`UPower`), **Windows** (`powercfg` + CIM/WMI), and **Android** (`Termux:API` / `ADB`), powered by `Rich`.
+A modern, lightweight cross-platform CLI dashboard to check **battery health, wear level, cycle count, capacity, voltage, power draw, and temperature** right from your terminal on **Linux** (`UPower`), **Windows 10/11** (`powercfg` + CIM/WMI), and **Android** (`Termux:API` / `ADB`).
 
+[![Tests](https://github.com/SHANIB-C-K/Battery-information/actions/workflows/tests.yml/badge.svg)](https://github.com/SHANIB-C-K/Battery-information/actions/workflows/tests.yml)
+[![Latest Release](https://img.shields.io/github/v/release/SHANIB-C-K/Battery-information?label=release)](https://github.com/SHANIB-C-K/Battery-information/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/SHANIB-C-K/Battery-information?style=flat)](https://github.com/SHANIB-C-K/Battery-information/stargazers)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Android-blue)
 ![Python](https://img.shields.io/badge/python-3.8%2B-3776AB)
-![License](https://img.shields.io/badge/license-MIT-green)
-![Dependency](https://img.shields.io/badge/requires-rich-informational)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+> **Contents:** [Preview](#preview) · [Features](#features) · [Requirements](#requirements) · [Install](#installation) · [Usage](#usage) · [Android Setup](ANDROID.md) · [FAQ](#faq) · [Author](#author)
 
 ## Preview
 
@@ -33,16 +37,17 @@ battery-info  BAT0 · HP Primary                                  ● Fully Char
 SHANIB C K · shanibck.futurinx.com             v1.2.0 · --watch --compact --json
 ```
 
-> Renders with a cohesive dark color palette, smooth RGB gradient progress bars, and a clickable developer link in modern terminals (Windows Terminal, GNOME Terminal, Kitty, Alacritty, WezTerm, VS Code). Respects `NO_COLOR` and `--no-color`.
+> Renders with a cohesive dark color palette, smooth RGB gradient progress bars, and a clickable developer link in modern terminals (Windows Terminal, GNOME Terminal, Kitty, Alacritty, WezTerm, VS Code, Termux). Respects `NO_COLOR` and `--no-color`.
 
 ## Features
 
-- **Cross-platform** — native telemetry on **Linux** (`upower`), **Windows 10/11** (`powercfg /batteryreport /xml` + PowerShell CIM/WMI), **Android** (`termux-battery-status`), and connected phones via **ADB** (`--adb`).
-- **Modern dashboard UI** — clean rounded cards, gradient bars, and status indicator pill designed to fit comfortably in a standard `80×24` terminal.
-- **Responsive layout** — adapts to narrow terminals (`< 72` cols) with a `2×2` grid and stacked panels, and caps width at `100` cols on ultrawide displays.
-- **Battery health & wear tracking** — current vs. design capacity, degradation percentage, Wh lost, cycle count, voltage, power draw, AC adapter status, and ETA.
-- **Multiple output modes** — live auto-refreshing monitor (`--watch`), single-line summary (`--compact`), and script-friendly JSON (`--json`).
-- **Multi-battery support** — pick a specific battery with `--device` (e.g. `BAT0`, `BAT1`).
+- **Cross-platform battery monitor** — native telemetry on **Linux** (`upower`), **Windows 10/11** (`powercfg /batteryreport /xml` + PowerShell CIM/WMI), **Android** (`termux-battery-status`), and connected phones via **ADB** (`--adb`).
+- **Modern terminal dashboard UI** — clean rounded cards, RGB gradient bars, and status pill designed to fit comfortably inside a standard `80×24` terminal.
+- **Responsive layout** — adapts cleanly to narrow Termux phone screens (down to `36` columns) and caps width at `100` columns on ultrawide monitors.
+- **Battery health & degradation tracking** — full charge vs. design capacity (Wh), wear percentage, lost Wh, cycle count, voltage, power draw (W), AC/USB/Wireless source, temperature (°C on Android), and ETA.
+- **Script & status-bar friendly** — live auto-refreshing monitor (`--watch`), compact one-line summary (`--compact`), and structured JSON output (`--json`).
+- **Multi-battery support** — select a specific battery or Android serial with `--device` (e.g. `BAT0`, `BAT1`).
+- **Minimal dependencies** — pure Python standard library + `rich`.
 
 ## Requirements
 
@@ -52,7 +57,7 @@ SHANIB C K · shanibck.futurinx.com             v1.2.0 · --watch --compact --js
   - Debian / Ubuntu: `sudo apt install upower python3-rich`
   - Fedora: `sudo dnf install upower python3-rich`
   - Arch Linux: `sudo pacman -S upower python-rich`
-- **Windows 10 / 11**: uses built-in `powercfg` and PowerShell (`Get-CimInstance`). Recommended terminal: [Windows Terminal](https://aka.ms/terminal) for best Unicode and truecolor rendering.
+- **Windows 10 / 11**: uses built-in `powercfg` and PowerShell (`Get-CimInstance`). Recommended terminal: [Windows Terminal](https://aka.ms/terminal).
 - **Android**: [Termux](https://f-droid.org/en/packages/com.termux/) + [Termux:API](https://f-droid.org/en/packages/com.termux.api/) (from F-Droid), or `adb` from a PC. See the full [Android Setup Guide](ANDROID.md).
 
 ## Installation
@@ -113,7 +118,7 @@ See **[ANDROID.md](ANDROID.md)** for full step-by-step Android instructions, dir
 # Show the battery dashboard
 battery-info
 
-# Monitor a connected Android phone via ADB
+# Monitor a connected Android phone via ADB (no root needed)
 battery-info --adb
 
 # Live monitoring mode (refresh every 2 seconds by default)
@@ -122,14 +127,14 @@ battery-info --watch
 # Custom refresh interval (e.g. 5 seconds)
 battery-info --watch --interval 5
 
-# One-line compact summary
+# One-line compact summary (great for shell prompts or status bars)
 battery-info --compact
 # Example: BAT0  100%  ● Fully Charged  ·  87.5% health  ·  61 cycles
 
-# JSON output for scripts or status bars
+# JSON output for scripts, automation, Waybar, or Polybar
 battery-info --json
 
-# Select a specific battery device
+# Select a specific battery device (or ADB serial)
 battery-info --device BAT1
 
 # Disable ANSI colors
@@ -139,6 +144,20 @@ battery-info --no-color
 battery-info --help
 battery-info --version
 ```
+
+## FAQ
+
+### How do I check laptop battery health and cycle count on Linux terminal?
+Run `battery-info` after installing with `./install.sh` or `pip`. It reads live telemetry from `upower` and displays battery health %, wear %, lost Wh, cycle count, voltage, power draw, and remaining time.
+
+### How do I check laptop battery health and wear level on Windows without generating an HTML report?
+Run `battery-info` in PowerShell or Windows Terminal. It reads `powercfg /batteryreport /xml` into a temporary directory (auto-cleaned) plus live CIM/WMI readings so you get a clean instant dashboard with zero leftover files.
+
+### How do I check Android battery temperature and health without root?
+Use [Termux](ANDROID.md) directly on your phone (`battery-info`) or connect your phone to a PC via USB/Wireless debugging and run `battery-info --adb`.
+
+### Can I use `battery-info` in scripts or status bars like Waybar / Polybar?
+Yes! Use `battery-info --json` for structured machine-readable JSON, or `battery-info --compact` for a concise one-line status string.
 
 ## Uninstall
 
@@ -156,7 +175,7 @@ Developed by **SHANIB C K**
 
 ## Contributing
 
-Issues and pull requests are welcome! Feel free to open an issue for bugs, feature requests, or compatibility improvements on different laptops.
+Issues, feature requests, and pull requests are welcome! If this tool helps you, consider giving the repo a star so more Linux, Windows, and Android users can discover it.
 
 ## License
 

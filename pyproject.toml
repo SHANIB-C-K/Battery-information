@@ -10,7 +10,27 @@ readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
 authors = [{ name = "SHANIB C K" }]
-keywords = ["battery", "cli", "terminal", "rich", "upower", "windows", "linux", "android", "termux", "adb", "power"]
+keywords = [
+    "battery",
+    "battery-health",
+    "battery-monitor",
+    "battery-info",
+    "cycle-count",
+    "laptop-battery",
+    "system-monitor",
+    "power-management",
+    "cli",
+    "terminal",
+    "dashboard",
+    "rich",
+    "linux",
+    "upower",
+    "windows",
+    "powercfg",
+    "android",
+    "termux",
+    "adb",
+]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
