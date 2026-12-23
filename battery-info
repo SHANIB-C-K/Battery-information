@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Modern terminal battery dashboard powered by UPower and Rich."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+from rich import box
+from rich.console import Console, Group
+from rich.constrain import Constrain
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+__version__ = "1.0.0"
+
+# Cohesive Tokyo-Night / GitHub-Dark inspired palette
+THEME = {
+    "border": "#30363d",
+    "border_accent": "#384152",
+    "track": "#2d333b",
+    "text": "#e6edf3",
+    "muted": "#8b949e",
+    "dim": "#6e7681",
+    "accent": "#58a6ff",
+    "cyan": "#39c5cf",
+    "green": "#3fb950",
+    "yellow": "#d29922",
+    "red": "#f85149",
+    "purple": "#bc8cff",
+}
+
+GRADIENTS = {
+    "green": ((46, 160, 67), (86, 211, 100)),
+    "cyan": ((56, 139, 253), (57, 197, 207)),
+    "yellow": ((210, 153, 34), (242, 204, 96)),
+    "red": ((218, 54, 51), (248, 81, 73)),
+}
+
+MAX_DASHBOARD_WIDTH = 100
+
+
+def _run_upower(args: list[str]) -> str:
+    """Execute a upower command and return stdout."""
+    if shutil.which("upower") is None:
+        raise RuntimeError(
+            "upower is not installed. Install it via your package manager "
+            "(e.g. 'sudo apt install upower')."
+        )
+    try:
+        return subprocess.check_output(
+            ["upower", *args], text=True, stderr=subprocess.PIPE
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip() or str(exc)
+        raise RuntimeError(f"upower command failed: {detail}") from exc
+
+
+def parse_upower_block(output: str) -> dict[str, str]:
+    """Parse key-value pairs from `upower -i` output, preserving multi-word keys."""
+    data: dict[str, str] = {}
+    for line in output.splitlines():
+        match = re.match(r"^\s*([a-zA-Z0-9][a-zA-Z0-9 _-]*?):\s+(.*)$", line)
+        if match:
+            key = match.group(1).strip().lower()
+            value = match.group(2).strip().strip("'")
+            data[key] = value
+    return data
+
+
+def list_batteries() -> list[str]:
+    """Return UPower object paths for all detected batteries."""
+    devices = _run_upower(["-e"]).splitlines()
+    return [d.strip() for d in devices if "/battery_" in d]
+
+
+def read_ac_online() -> bool | None:
+    """Return True if any AC line-power supply is online, False if offline, None if unknown."""
+    try:
+        devices = _run_upower(["-e"]).splitlines()
+        ac_devices = [d.strip() for d in devices if "/line_power_" in d]
+        if not ac_devices:
+            return None
+        for dev in ac_devices:
+            info = parse_upower_block(_run_upower(["-i", dev]))
+            if info.get("online", "").lower() == "yes":
+                return True
+        return False
+    except RuntimeError:
+        return None
+
+
+def parse_float(data: dict[str, str], key: str) -> float | None:
+    """Extract the first numeric value from a field."""
+    match = re.search(r"-?\d+(?:\.\d+)?", data.get(key, ""))
+    return float(match.group()) if match else None
+
+
+def parse_int(data: dict[str, str], key: str) -> int | None:
+    """Extract an integer value from a field."""
+    val = parse_float(data, key)
+    return int(round(val)) if val is not None else None
+
+
+def format_relative_updated(raw: str) -> str:
+    """Shorten UPower's verbose updated timestamp to a concise relative string."""
+    if not raw:
+        return "N/A"
+    match = re.search(r"\(([^)]+)\)", raw)
+    if not match:
+        return raw[:20]
+    rel = match.group(1).strip()
+    rel = re.sub(r"\s+seconds?\s+ago$", "s ago", rel)
+    rel = re.sub(r"\s+minutes?\s+ago$", "m ago", rel)
+    rel = re.sub(r"\s+hours?\s+ago$", "h ago", rel)
+    return rel
+
+
+def format_eta(raw: str | None) -> str | None:
+    """Format UPower ETA text compactly (e.g. '2.4 hours' -> '2h 24m')."""
+    if not raw:
+        return None
+    match = re.match(r"([\d.]+)\s*(second|minute|hour|day)s?", raw.strip().lower())
+    if not match:
+        return raw.strip()
+    amount = float(match.group(1))
+    unit = match.group(2)
+    if unit == "hour":
+        total_min = int(round(amount * 60))
+        hrs, mins = divmod(total_min, 60)
+        return f"{hrs}h {mins:02d}m" if hrs else f"{mins}m"
+    if unit == "minute":
+        total_min = int(round(amount))
+        if total_min >= 60:
+            hrs, mins = divmod(total_min, 60)
+            return f"{hrs}h {mins:02d}m"
+        return f"{total_min}m"
+    if unit == "second":
+        return f"{int(round(amount))}s"
+    return f"{amount:.1f}d"
+
+
+def collect_metrics(device_name: str | None = None) -> dict[str, Any]:
+    """Gather and normalize battery telemetry from UPower."""
+    batteries = list_batteries()
+    if not batteries:
+        raise RuntimeError("No battery detected on this system.")
+
+    if device_name:
+        target = next(
+            (b for b in batteries if b.endswith(f"/battery_{device_name}") or b == device_name),
+            None,
+        )
+        if not target:
+            available = ", ".join(b.split("/battery_")[-1] for b in batteries)
+            raise RuntimeError(
+                f"Battery '{device_name}' not found. Available: {available}"
+            )
+    else:
+        target = batteries[0]
+
+    raw = parse_upower_block(_run_upower(["-i", target]))
+    ac_online = read_ac_online()
+
+    energy = parse_float(raw, "energy")
+    energy_full = parse_float(raw, "energy-full")
+    energy_design = parse_float(raw, "energy-full-design")
+    energy_rate = parse_float(raw, "energy-rate")
+    voltage = parse_float(raw, "voltage")
+    percentage = parse_float(raw, "percentage")
+    cycles = parse_int(raw, "charge-cycles")
+    health = parse_float(raw, "capacity")
+
+    if energy_full is not None and energy_design and energy_design > 0:
+        health = (energy_full / energy_design) * 100.0
+
+    wear = max(0.0, 100.0 - health) if health is not None else None
+    loss_wh = (
+        max(0.0, energy_design - energy_full)
+        if energy_design is not None and energy_full is not None
+        else None
+    )
+
+    state = raw.get("state", "unknown").lower()
+    time_to_empty = format_eta(raw.get("time to empty"))
+    time_to_full = format_eta(raw.get("time to full"))
+
+    if health is None:
+        condition, health_key = "Unknown", "yellow"
+    elif health >= 80:
+        condition, health_key = "Good", "green"
+    elif health >= 60:
+        condition, health_key = "Fair", "yellow"
+    else:
+        condition, health_key = "Weak", "red"
+
+    if percentage is None:
+        charge_key = "cyan"
+    elif state == "charging":
+        charge_key = "cyan"
+    elif state == "fully-charged":
+        charge_key = "green"
+    elif percentage < 20:
+        charge_key = "red"
+    elif percentage < 45:
+        charge_key = "yellow"
+    else:
+        charge_key = "green"
+
+    return {
+        "device_path": target,
+        "device": raw.get("native-path") or target.split("/battery_")[-1],
+        "vendor": raw.get("vendor") or "Unknown",
+        "model": raw.get("model") or "Unknown",
+        "technology": (
+            raw.get("technology", "Unknown").capitalize()
+            if raw.get("technology")
+            else "Unknown"
+        ),
+        "state": state,
+        "warning_level": (raw.get("warning-level") or "none").title(),
+        "ac_online": ac_online,
+        "percentage": percentage,
+        "health": health,
+        "condition": condition,
+        "wear": wear,
+        "loss_wh": loss_wh,
+        "cycles": cycles,
+        "energy_wh": energy,
+        "energy_full_wh": energy_full,
+        "energy_design_wh": energy_design,
+        "energy_rate_w": energy_rate,
+        "voltage_v": voltage,
+        "time_to_empty": time_to_empty,
+        "time_to_full": time_to_full,
+        "updated": format_relative_updated(raw.get("updated", "")),
+        "updated_raw": raw.get("updated", ""),
+        "charge_color_key": charge_key,
+        "health_color_key": health_key,
+    }
+
+
+def status_meta(state: str) -> tuple[str, str, str]:
+    """Return (glyph, label, color_hex) for a battery state."""
+    mapping = {
+        "charging": ("⚡", "Charging", THEME["cyan"]),
+        "discharging": ("●", "Discharging", THEME["yellow"]),
+        "fully-charged": ("●", "Fully Charged", THEME["green"]),
+        "pending-charge": ("◐", "Pending Charge", THEME["accent"]),
+        "pending-discharge": ("◐", "Pending Discharge", THEME["yellow"]),
+        "empty": ("○", "Empty", THEME["red"]),
+    }
+    if state in mapping:
+        return mapping[state]
+    return ("●", state.replace("-", " ").title(), THEME["muted"])
+
+
+def gradient_bar(value: float | None, width: int, palette_key: str) -> Text:
+    """Render a sleek horizontal gradient gauge bar."""
+    bar_text = Text()
+    if value is None:
+        bar_text.append("─" * width, style=THEME["track"])
+        return bar_text
+
+    clamped = max(0.0, min(100.0, value))
+    filled = round((clamped / 100.0) * width)
+    start_rgb, end_rgb = GRADIENTS.get(palette_key, GRADIENTS["cyan"])
+
+    for i in range(filled):
+        t = i / max(1, filled - 1)
+        r = round(start_rgb[0] + (end_rgb[0] - start_rgb[0]) * t)
+        g = round(start_rgb[1] + (end_rgb[1] - start_rgb[1]) * t)
+        b = round(start_rgb[2] + (end_rgb[2] - start_rgb[2]) * t)
+        bar_text.append("━", style=f"rgb({r},{g},{b})")
+
+    if filled < width:
+        bar_text.append("─" * (width - filled), style=THEME["track"])
+    return bar_text
+
+
+def kpi_card(label: str, value: str, subtitle: str, accent_hex: str) -> Panel:
+    """Build a crisp rounded KPI metric card."""
+    body = Text(no_wrap=True, overflow="ellipsis")
+    body.append(label.upper(), style=f"bold {THEME['muted']}")
+    body.append("\n")
+    body.append(value, style=f"bold {accent_hex}")
+    body.append("\n")
+    body.append(subtitle, style=THEME["dim"])
+    return Panel(
+        body,
+        box=box.ROUNDED,
+        border_style=THEME["border"],
+        padding=(0, 1),
+    )
+
+
+def kv_table(rows: list[tuple[str, str, str]]) -> Table:
+    """Build a compact two-column key/value table."""
+    table = Table.grid(expand=True, padding=(0, 1))
+    table.add_column(style=THEME["muted"], no_wrap=True)
+    table.add_column(justify="right", no_wrap=True, overflow="ellipsis")
+    for label, value, value_style in rows:
+        table.add_row(label, Text(value, style=value_style))
+    return table
+
+
+def _eta_summary(m: dict[str, Any]) -> str:
+    """Short contextual subtitle for charge status."""
+    state = m["state"]
+    if state == "charging":
+        return f"{m['time_to_full']} to full" if m["time_to_full"] else "Charging on AC"
+    if state == "discharging":
+        return f"{m['time_to_empty']} left" if m["time_to_empty"] else "On battery"
+    if state == "fully-charged":
+        return "On AC power" if m["ac_online"] else "Ready"
+    if state == "pending-charge":
+        return "Waiting to charge"
+    return state.replace("-", " ").title()
+
+
+def _wear_color(wear: float | None) -> str:
+    if wear is None:
+        return THEME["muted"]
+    if wear < 15:
+        return THEME["green"]
+    if wear < 30:
+        return THEME["yellow"]
+    return THEME["red"]
+
+
+def render_dashboard(m: dict[str, Any], width: int) -> Constrain:
+    """Compose the full modern terminal dashboard."""
+    inner_width = max(48, min(width, MAX_DASHBOARD_WIDTH))
+    wide = inner_width >= 72
+    glyph, status_label, status_color = status_meta(m["state"])
+
+    # 1. Clean borderless header bar
+    header = Table.grid(expand=True)
+    header.add_column(ratio=1)
+    header.add_column(justify="right", no_wrap=True)
+
+    title = Text()
+    title.append("battery-info", style=f"bold {THEME['text']}")
+    title.append("  ", style="")
+    title.append(f"{m['device']} · {m['vendor']} {m['model']}", style=THEME["muted"])
+
+    pill = Text()
+    pill.append(f"{glyph} ", style=f"bold {status_color}")
+    pill.append(status_label, style=f"bold {status_color}")
+
+    header.add_row(title, pill)
+
+    rule = Text("─" * inner_width, style=THEME["border"])
+
+    # 2. KPI metric cards
+    charge_val = f"{m['percentage']:.0f}%" if m["percentage"] is not None else "N/A"
+    health_val = f"{m['health']:.1f}%" if m["health"] is not None else "N/A"
+    cycles_val = str(m["cycles"]) if m["cycles"] is not None else "N/A"
+    wear_val = f"{m['wear']:.1f}%" if m["wear"] is not None else "N/A"
+
+    charge_accent = THEME[m["charge_color_key"]]
+    health_accent = THEME[m["health_color_key"]]
+    wear_accent = _wear_color(m["wear"])
+
+    wear_sub = f"-{m['loss_wh']:.1f} Wh lost" if m["loss_wh"] is not None else "degradation"
+    cards = [
+        kpi_card("Charge", charge_val, _eta_summary(m), charge_accent),
+        kpi_card("Health", health_val, f"{m['condition']} condition", health_accent),
+        kpi_card("Cycles", cycles_val, "charge cycles", THEME["purple"]),
+        kpi_card("Wear", wear_val, wear_sub, wear_accent),
+    ]
+
+    if wide:
+        kpi_grid = Table.grid(expand=True, padding=(0, 1))
+        for _ in range(4):
+            kpi_grid.add_column(ratio=1)
+        kpi_grid.add_row(*cards)
+    else:
+        kpi_grid = Table.grid(expand=True, padding=(0, 1))
+        kpi_grid.add_column(ratio=1)
+        kpi_grid.add_column(ratio=1)
+        kpi_grid.add_row(cards[0], cards[1])
+        kpi_grid.add_row(cards[2], cards[3])
+
+    # 3. Sleek energy & health gauge panel
+    bar_width = max(14, inner_width - (38 if wide else 21))
+    gauges = Table.grid(expand=True, padding=(0, 1))
+    gauges.add_column(width=7, no_wrap=True)
+    gauges.add_column(ratio=1, no_wrap=True)
+    gauges.add_column(width=6, justify="right", no_wrap=True)
+    if wide:
+        gauges.add_column(width=15, justify="right", style=THEME["muted"], no_wrap=True)
+
+    charge_detail = (
+        f"{m['energy_wh']:.1f} / {m['energy_full_wh']:.1f} Wh"
+        if m["energy_wh"] is not None and m["energy_full_wh"] is not None
+        else "N/A"
+    )
+    health_detail = (
+        f"{m['energy_full_wh']:.1f} / {m['energy_design_wh']:.1f} Wh"
+        if m["energy_full_wh"] is not None and m["energy_design_wh"] is not None
+        else "N/A"
+    )
+
+    charge_row = [
+        Text("Charge", style=f"bold {THEME['text']}"),
+        gradient_bar(m["percentage"], bar_width, m["charge_color_key"]),
+        Text(charge_val, style=f"bold {charge_accent}"),
+    ]
+    health_row = [
+        Text("Health", style=f"bold {THEME['text']}"),
+        gradient_bar(m["health"], bar_width, m["health_color_key"]),
+        Text(health_val, style=f"bold {health_accent}"),
+    ]
+    if wide:
+        charge_row.append(charge_detail)
+        health_row.append(health_detail)
+
+    gauges.add_row(*charge_row)
+    gauges.add_row(*health_row)
+
+    gauge_panel = Panel(
+        gauges,
+        title=f"[bold {THEME['accent']}]Energy Overview[/]",
+        title_align="left",
+        box=box.ROUNDED,
+        border_style=THEME["border"],
+        padding=(0, 1),
+    )
+
+    # 4. Power & Device detail panels
+    ac_text = (
+        "Connected" if m["ac_online"] is True
+        else "Disconnected" if m["ac_online"] is False
+        else "Unknown"
+    )
+    ac_style = (
+        f"bold {THEME['green']}" if m["ac_online"] is True
+        else f"{THEME['muted']}"
+    )
+
+    power_rows = [
+        (
+            "Current Energy",
+            f"{m['energy_wh']:.2f} Wh" if m["energy_wh"] is not None else "N/A",
+            THEME["text"],
+        ),
+        (
+            "Full Capacity",
+            f"{m['energy_full_wh']:.2f} Wh" if m["energy_full_wh"] is not None else "N/A",
+            THEME["text"],
+        ),
+        (
+            "Design Capacity",
+            f"{m['energy_design_wh']:.2f} Wh" if m["energy_design_wh"] is not None else "N/A",
+            THEME["text"],
+        ),
+        (
+            "Voltage",
+            f"{m['voltage_v']:.2f} V" if m["voltage_v"] is not None else "N/A",
+            THEME["text"],
+        ),
+        (
+            "Power Draw",
+            f"{m['energy_rate_w']:.2f} W" if m["energy_rate_w"] is not None else "N/A",
+            THEME["yellow"] if (m["energy_rate_w"] or 0) > 0 else THEME["text"],
+        ),
+        ("AC Adapter", ac_text, ac_style),
+    ]
+
+    warn_style = (
+        THEME["green"] if m["warning_level"].lower() == "none"
+        else f"bold {THEME['yellow']}" if m["warning_level"].lower() == "low"
+        else f"bold {THEME['red']}"
+    )
+
+    device_rows = [
+        ("Vendor", m["vendor"], THEME["text"]),
+        ("Model", m["model"], THEME["text"]),
+        ("Device", m["device"], THEME["text"]),
+        ("Technology", m["technology"], THEME["text"]),
+        ("Warning", m["warning_level"], warn_style),
+        ("Updated", m["updated"], THEME["muted"]),
+    ]
+
+    power_panel = Panel(
+        kv_table(power_rows),
+        title=f"[bold {THEME['cyan']}]Power & Capacity[/]",
+        title_align="left",
+        box=box.ROUNDED,
+        border_style=THEME["border"],
+        padding=(0, 1),
+    )
+    device_panel = Panel(
+        kv_table(device_rows),
+        title=f"[bold {THEME['purple']}]Device Details[/]",
+        title_align="left",
+        box=box.ROUNDED,
+        border_style=THEME["border"],
+        padding=(0, 1),
+    )
+
+    if wide:
+        details_grid = Table.grid(expand=True, padding=(0, 1))
+        details_grid.add_column(ratio=1)
+        details_grid.add_column(ratio=1)
+        details_grid.add_row(power_panel, device_panel)
+    else:
+        details_grid = Group(power_panel, device_panel)
+
+    # 5. Subtle footer
+    footer = Table.grid(expand=True)
+    footer.add_column(ratio=1)
+    footer.add_column(justify="right", no_wrap=True)
+    footer.add_row(
+        Text(f"upower · battery-info v{__version__}", style=THEME["dim"]),
+        Text("--watch  --compact  --json", style=THEME["dim"]),
+    )
+
+    return Constrain(
+        Group(
+            header,
+            rule,
+            Text(""),
+            kpi_grid,
+            gauge_panel,
+            details_grid,
+            footer,
+        ),
+        width=inner_width,
+    )
+
+
+def render_compact(m: dict[str, Any]) -> Text:
+    """Render a sleek single-line battery summary."""
+    glyph, status_label, status_color = status_meta(m["state"])
+    line = Text()
+    line.append(m["device"], style=f"bold {THEME['text']}")
+    line.append("  ")
+    if m["percentage"] is not None:
+        line.append(
+            f"{m['percentage']:.0f}%",
+            style=f"bold {THEME[m['charge_color_key']]}",
+        )
+    else:
+        line.append("N/A", style=THEME["muted"])
+    line.append(f"  {glyph} {status_label}", style=status_color)
+    if m["health"] is not None:
+        line.append("  ·  ", style=THEME["dim"])
+        line.append(
+            f"{m['health']:.1f}% health",
+            style=THEME[m["health_color_key"]],
+        )
+    if m["cycles"] is not None:
+        line.append("  ·  ", style=THEME["dim"])
+        line.append(f"{m['cycles']} cycles", style=THEME["muted"])
+    eta = _eta_summary(m)
+    if eta and m["state"] in {"charging", "discharging"}:
+        line.append("  ·  ", style=THEME["dim"])
+        line.append(eta, style=THEME["muted"])
+    return line
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="battery-info",
+        description="Modern terminal battery health and power dashboard powered by UPower.",
+    )
+    parser.add_argument(
+        "-w", "--watch",
+        action="store_true",
+        help="continuously refresh the dashboard in real time",
+    )
+    parser.add_argument(
+        "-i", "--interval",
+        type=float,
+        default=2.0,
+        metavar="SEC",
+        help="refresh interval in seconds for --watch mode (default: 2.0)",
+    )
+    parser.add_argument(
+        "-d", "--device",
+        metavar="NAME",
+        help="battery device name (e.g. BAT0, BAT1)",
+    )
+    parser.add_argument(
+        "-c", "--compact",
+        action="store_true",
+        help="print a concise one-line summary",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="output battery metrics as JSON",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="disable colored terminal output",
+    )
+    parser.add_argument(
+        "-v", "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.interval <= 0:
+        print("Error: --interval must be greater than 0.", file=sys.stderr)
+        return 2
+
+    console = Console(no_color=args.no_color)
+    display_width = max(48, min(console.size.width, MAX_DASHBOARD_WIDTH))
+
+    try:
+        if args.json:
+            metrics = collect_metrics(args.device)
+            output = {
+                k: v for k, v in metrics.items()
+                if not k.endswith("_color_key")
+            }
+            print(json.dumps(output, indent=2))
+            return 0
+
+        if args.compact:
+            console.print(render_compact(collect_metrics(args.device)))
+            return 0
+
+        if args.watch:
+            with Live(
+                render_dashboard(collect_metrics(args.device), display_width),
+                console=console,
+                screen=True,
+                auto_refresh=False,
+            ) as live:
+                while True:
+                    time.sleep(args.interval)
+                    display_width = max(48, min(console.size.width, MAX_DASHBOARD_WIDTH))
+                    live.update(
+                        render_dashboard(collect_metrics(args.device), display_width),
+                        refresh=True,
+                    )
+        else:
+            console.print(render_dashboard(collect_metrics(args.device), display_width))
+            return 0
+
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[bold {THEME['red']}]error:[/] {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
